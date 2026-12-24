@@ -2,7 +2,7 @@
 
 Fantasy football tools for [Sleeper](https://sleeper.com) leagues.
 
-**[dpasceri.github.io/fantasy-2026](https://dpasceri.github.io/fantasy-2026/)**: paste a Sleeper league ID, pick your team, hit run. Monte Carlo sims of the rest of a guillotine league's season, run in your browser on all your cores: who gets chopped, what lineup to start, which free agents matter and what to bid in each FAAB auction. A full-precision run takes 4 to 5 s on a desktop and about 7 s on three cores.
+**[dpasceri.github.io/2026_FF_ClankerBall](https://dpasceri.github.io/2026_FF_ClankerBall/)**: paste a Sleeper league ID, pick your team, hit run. Monte Carlo sims of the rest of a guillotine league's season, run in your browser on all your cores: who gets chopped, what lineup to start, which free agents matter and what to bid in each FAAB auction. A full-precision run takes 4 to 5 s on a desktop and about 7 s on three cores.
 
 When a week is all but decided early (a rival 95% or more likely to be chopped with games still to play), the sheet offers a peek at next week: it treats that team as chopped, so you get next week's chop odds and lineup, and bid advice for that one roster's auction.
 
