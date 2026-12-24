@@ -96,19 +96,5 @@ export function solveSPD(A, b) {
   return x;
 }
 
-/** Least squares X b = y (np.linalg.lstsq for a full-rank tall X), via the normal equations. */
-export function lstsq(X, y) {
-  const p = X[0].length;
-  const A = Array.from({ length: p }, () => new Float64Array(p)), b = new Float64Array(p);
-  for (let r = 0; r < X.length; r++) {
-    const x = X[r];
-    for (let i = 0; i < p; i++) {
-      b[i] += x[i] * y[r];
-      for (let j = 0; j < p; j++) A[i][j] += x[i] * x[j];
-    }
-  }
-  return solveSPD(A, b);
-}
-
 // Python's round(): correctly rounded on the exact binary value, ties to even.
 export { pyRound } from "./pyfmt.js";

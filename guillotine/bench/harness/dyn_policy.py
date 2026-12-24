@@ -15,7 +15,7 @@ import random
 
 from common import *  # noqa: F401,F403
 from common import POS, best_lineup, eligible, np
-from auction import BidModel
+from bench.harness.auction_oct import BidModel
 from scipy.optimize import minimize
 from scipy.special import ndtr
 
@@ -299,6 +299,7 @@ def refit_bm(bm, rows):
     self.lg = bm.lg
     rows = [r for r in rows if r["budget"] > 0]
     self.rows = rows
+    self.prior, self.ref, self.shift = False, 1.0, 0.0  # a fit in this league's own dollars
     rids = sorted({r["rid"] for r in rows})
     ri = {rid: k for k, rid in enumerate(rids)}
     R = np.array([ri[r["rid"]] for r in rows])

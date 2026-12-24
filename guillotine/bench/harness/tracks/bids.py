@@ -49,7 +49,7 @@ from .player import factory, load_class
 
 import numpy as np
 import pandas as pd
-from auction import HORIZON, bid_history, gain
+from bench.harness.auction_oct import HORIZON, bid_history, gain
 from common import POS
 
 TRACK = "bids"

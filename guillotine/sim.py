@@ -25,6 +25,12 @@ INJ_HAZARD = {"QB": 0.086, "other": 0.064}
 INJ_LONG = {"QB": 0.20, "other": 0.126}
 INJ_MEAN_WEEKS = {"QB": 1.45, "other": 2.07}
 INJ_LONG_WEEKS = 99
+# A player ruled out now is projected again from some later week on. In that first week he is still out with this
+# probability, and a "still out" lasts as long as any other absence. Doubtful/Out regulars in nflverse 2016-2026 (n 1,190)
+# played 37/59/68/71/73% of the games 1-5 weeks later; this gives 37/60/70/75/77%. Fit to the Oct 1 or the Nov 4 2026
+# snapshot alone it is 0.66 or 0.59 (25 and 26 players), and each beats "back at full strength" on the other.
+STILL_OUT = 0.63
+RULED_OUT = ("Out", "IR", "PUP", "NA", "DNR")   # not Sus: a suspension's last week is known
 CHUNK = 8000
 
 _G = {}  # state shared with forked workers
@@ -61,7 +67,7 @@ class Universe:
             self.locked = {p for p, s in zip(self.pids, self.started) if s}
             self.starters0 = {rid: lg.starters(rid, lg.week) for rid in lg.rosters}
         grp = ["QB" if p == "QB" else "other" for p in self.pos]
-        self.haz = np.array([INJ_HAZARD[g] for g in grp], np.float32)
+        haz = np.array([INJ_HAZARD[g] for g in grp], np.float32)
         self.p_long = np.array([INJ_LONG[g] for g in grp])
         self.p_geo = np.array([1.0 / INJ_MEAN_WEEKS[g] for g in grp])
         for wi, w in enumerate(self.weeks):
@@ -75,6 +81,17 @@ class Universe:
                 self.game[wi, i] = games.setdefault(x.get("game") or f"_{i}", len(games))
             self.n_team.append(len(teams))
             self.n_game.append(len(games))
+        # haz[wi, i]: chance an available player starts an absence in week wi >= 1. For a player ruled out now: none
+        # until the first week he is projected again, and then the chance he is still out. (Week 0 uses p_out: he
+        # sits on his tag, and a sat tag is an absence like any other, so he may miss more weeks.)
+        self.haz = np.tile(haz, (W, 1))
+        for i, t in enumerate(tags):
+            back = np.flatnonzero(self.proj[:, i] > 0) if t in RULED_OUT else ()
+            if len(back):
+                self.haz[:back[0], i] = 0.0
+                self.haz[back[0], i] = STILL_OUT
+                if back[0] == 0:
+                    self.p_out[i] = STILL_OUT
 
     def paths(self, C, rng, wi0=0):
         """Yield (wi, score, avail) per week; arrays are (C, n+1), the last column is an empty slot."""
@@ -95,19 +112,19 @@ class Universe:
             avail = np.zeros((C, n + 1), bool)
             s = q[base] * (1 - fr) + q[base + 1] * fr
             if wi == 0:
-                avail[:, :n] = rng.random((C, n), dtype=np.float32) >= self.p_out
                 if self.locked:
                     s = np.where(self.started, self.pts0 + self.frac_left * s, s)
-                    avail[:, :n] |= self.started
             else:
                 loglev += rng.standard_normal((C, n), dtype=np.float32) * np.float32(LEVEL_STEP)
                 s *= np.exp(loglev - np.float32(0.5 * LEVEL_STEP ** 2 * wi))
-                new = (out_left == 0) & (rng.random((C, n), dtype=np.float32) < self.haz)
-                col = np.nonzero(new)[1]
-                out_left[new] = np.where(rng.random(len(col)) < self.p_long[col], INJ_LONG_WEEKS,
-                                         rng.geometric(self.p_geo[col]))
-                avail[:, :n] = out_left == 0
-                out_left[out_left > 0] -= 1
+            new = (out_left == 0) & (rng.random((C, n), dtype=np.float32) < (self.haz[wi] if wi else self.p_out))
+            if wi == 0 and self.locked:
+                new &= ~self.started
+            col = np.nonzero(new)[1]
+            out_left[new] = np.where(rng.random(len(col)) < self.p_long[col], INJ_LONG_WEEKS,
+                                     rng.geometric(self.p_geo[col]))
+            avail[:, :n] = out_left == 0
+            out_left[out_left > 0] -= 1
             score[:, :n] = s
             yield wi, score, avail
 

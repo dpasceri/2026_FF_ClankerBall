@@ -1,6 +1,6 @@
-/* The web cheat sheet (report.js markup; report.py keeps its own CSS for the local sheet).
+/* The web cheat sheet (report.js markup).
    Dark, set like an analyst's report: sans for headings and prose, tabular mono for numbers.
-   Color only where it carries meaning: you (blue) vs rivals (orange), risk levels, the bid-style heatmap and the
+   Color only where it carries meaning: you (blue) vs rivals (orange), risk levels and the
    FAAB pace lines. The section rail, key figures and call links are added by the wrapper in src/app.js. */
 :root {
   color-scheme: dark;
@@ -9,7 +9,6 @@
   --tab: #333; --tab-ink: #ddd;
   --you: #5aa8ff; --you-wash: rgba(90, 168, 255, .09); --rival: #ff8f45;
   --good: #4cc35e; --warn: #e3a92b; --crit: #ff5d52; --s3: #4cc35e; --s4: #a98bff;
-  --h1: #cde2fb; --h2: #86b6ef; --h3: #3987e5; --h4: #1c5cab; --h5: #10305a;
   --sans: system-ui, -apple-system, "Segoe UI", "Ubuntu Sans", Ubuntu, Roboto, "Noto Sans", "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", SFMono-Regular, "Cascadia Mono", "Ubuntu Sans Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
   --f-display: var(--sans); --f-body: var(--sans); --f-data: var(--mono);
@@ -25,10 +24,10 @@ b, strong { font-weight: 650; color: var(--ink); }
 
 .wrap { max-width: 920px; margin: 0 auto; padding: 32px 16px 96px; display: grid; gap: 28px; }
 
-/* ---- header: running head, title, provenance; then the key figures */
+/* ---- header: title, league and week, provenance; then the key figures */
 header.top { display: grid; gap: 10px 32px; align-items: end; }
-header.top .sub { font: 500 11.5px/1.4 var(--sans); text-transform: uppercase; letter-spacing: .09em; color: var(--muted); }
-header.top h1 { font: 600 clamp(30px, 5vw, 42px)/1.05 var(--sans); letter-spacing: -.01em; margin: 8px 0 0; }
+header.top .sub { font: 14px/1.45 var(--sans); color: var(--muted); }
+header.top h1 { font: 600 clamp(30px, 5vw, 42px)/1.05 var(--sans); letter-spacing: -.01em; margin: 0 0 8px; }
 header.top .meta { font: 12px/1.6 var(--mono); color: var(--muted); }
 @media (min-width: 720px) { header.top { grid-template-columns: 1fr auto; } header.top .meta { text-align: right; } }
 
@@ -126,17 +125,7 @@ svg [data-tip]:focus-visible > :first-child { stroke: var(--ink-2); }
 .scen:first-child { border-top: 0; padding-top: 0; }
 .scen h3 { margin: 0; font: 600 15px/1.4 var(--sans); display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
 .scen h3 .num { color: var(--muted); font-weight: 400; }
-.minis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 24px 28px; padding-top: 6px; }
-.mini { min-width: 0; display: grid; align-content: start; gap: 4px; }
-.mini h4 { margin: 0; font: 600 13.5px/1.4 var(--sans); padding-bottom: 4px; border-bottom: 1px solid var(--grid); }
-.mini .verdict { font-size: 12.5px; line-height: 1.5; color: var(--muted); margin: 0 0 6px; }
-.mini .verdict b { color: var(--ink); font-family: var(--mono); font-weight: 600; }
 
-table.heat { width: auto; }
-.heat th { border-bottom: 0; padding: 4px 12px 4px 0; }
-.heat th.r { text-align: center; padding-right: 0; }
-.heat td { text-align: center; padding: 7px 14px; border: 2px solid var(--bg); font-family: var(--mono); font-size: 12.75px; font-variant-numeric: tabular-nums; }
-.heat tbody tr:hover > * { background: none; }
 
 /* ---- back of the sheet */
 .math { display: grid; gap: 14px; }

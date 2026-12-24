@@ -14,7 +14,7 @@ import time
 from common import *  # noqa: F401,F403
 from common import OUT, POS, THREADS, J, League, best_lineup, np
 import dynamic
-from auction import BidModel, faab_history, gain, p_win_curve, price_backtest, top_rival_bids
+from auction import BidModel, bid_caps, faab_history, gain, p_win_curve, pool_ranks, price_backtest, top_rival_bids
 from model import PlayerModel
 from model import fit as fit_model
 from sim import SeasonPlan, Universe, enumerate_lineups, run_season, run_week_lineups
@@ -65,13 +65,27 @@ def quantiles_from_hist(h, qs):
 
 
 def summarize_grid(pts):
-    """pts: [(bid, p_win, se)] sorted by bid -> best bid, walk-away bid, gain vs not bidding."""
+    """pts: [(bid, p_win, se)] sorted by bid -> best bid, walk-away bid, gain vs not bidding.
+
+    Each bid's win chance is averaged with the straight line between its neighbours', which leaves a straight curve as it
+    is however unevenly the bids are spaced. $0 is skipping him, so it keeps its own number. The walk-away is where the
+    curve, past the best bid, first falls below skipping, on the line between the two bids around it."""
     bids = np.array([p[0] for p in pts], float)
     pw = np.array([p[1] for p in pts])
-    sm = np.convolve(np.r_[pw[0], pw, pw[-1]], [0.25, 0.5, 0.25], mode="valid")
+    sm = pw.copy()
+    if len(pw) > 2:
+        w = (bids[2:] - bids[1:-1]) / (bids[2:] - bids[:-2])
+        sm[1:-1] = 0.5 * pw[1:-1] + 0.5 * (w * pw[:-2] + (1 - w) * pw[2:])
     j = int(np.argmax(sm))
     se = float(np.mean([p[2] for p in pts]))
-    walk = max(int(b) for b, s in zip(bids, sm) if s >= sm[0])
+    walk = int(bids[j])
+    if j > 0:
+        i = j
+        while i < len(sm) - 1 and sm[i + 1] >= sm[0]:
+            i += 1
+        walk = int(bids[i])
+        if i < len(sm) - 1:
+            walk = int(bids[i] + (bids[i + 1] - bids[i]) * (sm[i] - sm[0]) / (sm[i] - sm[i + 1]))
     return {"grid": [{"bid": int(b), "p_win": float(p), "se": float(s)} for b, p, s in pts],
             "best_bid": int(bids[j]), "best_p_win": float(sm[j]), "p_win_if_zero": float(sm[0]),
             "walk_away": walk, "good_range": [int(min(b for b, s in zip(bids, sm) if s >= sm[j] - se)),
@@ -182,11 +196,11 @@ def main():
     # 3. the next auction: static value of each player, rival bid curves
     if pending:
         cases = [(pending["rid"], pend_pool)]
-        win0, w_lo, bid_leg = 0, lg.week, lg.week - 1
+        win0, w_lo = 0, lg.week
     else:
         cases = [(t, [i for i in ros[t] if sum(lg.proj_pts(i, w) for w in weeks[1:]) > 0])
                  for t in sorted((t for t in teams if t != me), key=lambda t: -S["chop"][0, teams.index(t), 0])]
-        win0, w_lo, bid_leg = 1, lg.week + 1, lg.week
+        win0, w_lo = 1, lg.week + 1
     var2, alive2, lab2 = [], [], []
     for kk, plist in cases:
         mask = [t != kk for t in teams]
@@ -196,25 +210,28 @@ def main():
     S2 = run_season(U, SeasonPlan(U, teams, ros, me, var2, alive0=alive2, wi0=win0), 320_000 // k, seed=3)
     base_win = {kk: float(S2["win"][v, me_t]) for v, (kk, i) in enumerate(lab2) if i is None}
     rng = np.random.default_rng(17)
-    scen = []
+    scen, my_cap = [], {}  # my_cap: more than this is wasted, no rival can match it
     for kk, plist in cases:
-        others = {t: lg.faab(t) for t in teams if t not in (me, kk)}
+        others = bid_caps({t: lg.faab(t) for t in teams if t != kk})
+        gains = {t: {i: gain(lg, ros[t], i, w_lo, w_lo + 3) for i in plist} for t in others}
+        rank = dict(zip(plist, pool_ranks([sum(g[i] for t, g in gains.items() if lg.faab(t) > 0) for i in plist])))
+        my_cap[kk] = others.pop(me)
         rows = []
         for v, (k2, i) in enumerate(lab2):
             if k2 != kk or i is None:
                 continue
-            gains = {t: gain(lg, ros[t], i, w_lo, w_lo + 3) for t in others}
-            top = top_rival_bids(bm, others, gains, bid_leg, rng, 60_000)
+            g_i = {t: gains[t][i] for t in others}
+            top = top_rival_bids(bm, others, g_i, rank[i], rng, 60_000)
             curve = p_win_curve(top, lg.faab(me))
             rows.append({
                 "pid": i, "player": lg.label(i), "pos": lg.pos(i), "inj": lg.info.get(i, {}).get("inj"),
-                "gain_me": round(gain(lg, ros[me], i, w_lo, w_lo + 3), 2),
+                "gain_me": round(gains[me][i], 2),
                 "d_win_static": float(S2["win"][v, me_t]) - base_win[kk],
                 "rival_top": {str(q): float(np.quantile(top, q)) for q in (0.5, 0.8, 0.9, 0.95)},
                 "p_no_rival_bid": float((top == 0).mean()),
                 "p_beat_rivals": {str(b): float(curve[b]) for b in grid if b <= lg.faab(me)},
                 "rival_gains": [{"owner": lg.owner(t), "gain": round(g, 2), "faab": lg.faab(t)}
-                                for t, g in sorted(gains.items(), key=lambda kv: -kv[1])[:4]],
+                                for t, g in sorted(g_i.items(), key=lambda kv: -kv[1])[:4]],
             })
         rows.sort(key=lambda r: -r["d_win_static"])
         scen.append({"rid": kk, "owner": lg.owner(kk), "known": bool(pending),
@@ -266,10 +283,10 @@ def main():
     jobs = []
     for sc in scen[: (1 if pending else 4)]:
         for r in [r for r in sc["players"] if r["gain_me"] >= dynamic.MIN_GAIN][: (6 if pending else 3)]:
-            for b in grid:
-                if b <= B:
-                    extra = {} if pending else {"chopped0": sc["rid"]}
-                    jobs.append(pol | {"budget": B, "force": {r["pid"]: b}, "_pid": r["pid"], "_bid": b, "_k": sc["rid"]} | extra)
+            cap = my_cap[sc["rid"]]
+            for b in sorted({b for b in grid if b <= cap} | ({cap} if cap < B else set())):
+                extra = {} if pending else {"chopped0": sc["rid"]}
+                jobs.append(pol | {"budget": B, "force": {r["pid"]: b}, "_pid": r["pid"], "_bid": b, "_k": sc["rid"]} | extra)
     stress_jobs = [j | {"rival_boost": STRESS} for j in jobs if j["_pid"] == jobs[0]["_pid"] and j["_k"] == jobs[0]["_k"]] if jobs else []
     D3 = dynamic.run(U, bm, base, jobs + stress_jobs, (8_000 if pending else 4_000) // k, seed=13) if jobs else []
     tick(f"dynamic: forced-bid grid ({len(jobs) + len(stress_jobs)} settings)")

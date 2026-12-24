@@ -1,4 +1,4 @@
-// Python formatting semantics the cheat sheet relies on, so web/src/report.js matches guillotine/report.py byte for byte.
+// Python's formatting semantics, which the cheat sheet's numbers follow (report.js began as a port of a Python script).
 // All rounding works on the exact decimal value of the double and breaks exact ties to even, as CPython does
 // (JS toFixed/toPrecision break ties upward: (0.125).toFixed(2) is "0.13", Python's f"{0.125:.2f}" is "0.12").
 

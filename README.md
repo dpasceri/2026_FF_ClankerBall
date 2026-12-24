@@ -2,7 +2,7 @@
 
 Fantasy football tools for [Sleeper](https://sleeper.com) leagues.
 
-**[dpasceri.github.io/fantasy-2026](https://dpasceri.github.io/fantasy-2026/)**: paste a Sleeper league ID, pick your team, hit run. Monte Carlo sims of the rest of a guillotine league's season, run in your browser on all your cores: who gets chopped, what lineup to start, which free agents matter and what to bid in each FAAB auction. A full-precision run takes about 15 s on a 16-core desktop and under a minute on a recent phone.
+**[dpasceri.github.io/fantasy-2026](https://dpasceri.github.io/fantasy-2026/)**: paste a Sleeper league ID, pick your team, hit run. Monte Carlo sims of the rest of a guillotine league's season, run in your browser on all your cores: who gets chopped, what lineup to start, which free agents matter and what to bid in each FAAB auction. A full-precision run takes 4 to 5 s on a desktop and about 7 s on three cores.
 
 When a week is all but decided early (a rival 95% or more likely to be chopped with games still to play), the sheet offers a peek at next week: it treats that team as chopped, so you get next week's chop odds and lineup, and bid advice for that one roster's auction.
 
@@ -16,15 +16,15 @@ What's here:
 
 ## How the sims work
 
-Each player's weekly score is drawn from distributions fit to projected-vs-actual history in the league's own scoring, correlated by NFL team and game (a Gaussian copula). Every manager plays the lineup they'd set from projections, the lowest alive team is chopped, and the chopped roster is auctioned, with rival bids drawn from a model fit to the league's FAAB history (or a prior scaled to the league's budget when it has fewer than 20 bids). Every variant of your roster, lineup or bid is scored on the same simulated seasons, so the differences between them are much less noisy than the numbers themselves.
+Each player's weekly score comes from distributions fit to projected-vs-actual history in the league's own scoring, correlated by NFL team and game (a Gaussian copula). Every manager plays the lineup they'd set from projections, the lowest alive team is chopped, and the chopped roster is auctioned. Whoever nobody pays for is free to pick up.
 
-The web app gets more out of each simulated season than plain Monte Carlo would, without giving up accuracy for it:
+- **This week is worked out, not simulated.** Given how each NFL game and team does, players' scores are independent, so every lineup's total has an exact distribution (`week.js`, by Fourier transform). Only the average over the games is sampled, on a lattice. Every legal lineup gets its chop odds to about 0.003 points, for a twentieth of the work of the sims it replaced. Late in a week under way, when a team's total hangs on one player, it goes back to plain sims.
+- **The rest of the season is simulated with every auction in it** (`dynamic.js`). My chance of surviving each week is carried along a season as a weight, so no season ends early, and options are compared on the same seasons with the same rival bids. A season is worth 14 or more plain ones per unit of CPU. Each run measures its own error and draws more seasons if it falls short.
+- **Rival bids** (`auction.js`) come from a model fit to the league's own FAAB history, starting from two seasons of a 17-team league. Nobody bids more than $1 over what the richest other team has left, and the best names on a chopped roster draw the money.
+- **My bids** (`rule.js`) come from a rule planned for the league at the start of a run: bid *b* to maximize win(*b*) × [what he's worth − what the money would still buy later]. It bids on a whole roster at once and has no tuned constants.
+- **Free agents** are tried as moves, "add X, drop Y", with the auctions played out.
 
-- **Season sims are stratified and recombined.** Given the NFL game and team factors, each fantasy team's season is independent of the others'. So seasons are drawn in groups that share the factors, each team's season is recombined with the other teams' from the same group, and every version of your roster is played against every draw of the rivals. The draws themselves are spread evenly (Latin hypercube) over the factors, each player's weekly luck and injuries. On leagues of 9 and 15 teams a drawn season was worth 2.4 or more plain ones for the hardest number (a team's chop odds in one later week; about 4 at the median) and 3 to 18 for the value of a pickup or an auction player, so 320,000 of them replace 960,000.
-- **Every run checks its own precision.** The season sims' error is measured from the run itself and set against what the plain sims they replaced would have had. If any kind of number falls short, the run draws more seasons until it doesn't.
-- **This week's numbers are plain sims.** Who is chopped this week and the score to beat come from 640,000 plain sims of the week alone. Late in a week under way nearly all that is left to chance is a game or two that every team shares, and grouping doesn't help there.
-- **Bid grids get 16,000 seasons per bid.** A player's candidate bids share the rivals' bids and, when they lose the player, the rest of the season, so four times the paths cost about 40% more time, not 300%. That halves the noise in each bid's win chance: over eight reruns of one league the recommended bid held to the dollar for 7 of 12 players, against 3 of 12 at 4,000.
-- **Rival bid odds are exact.** The chance that a bid beats every rival comes from the bid model's formula, not from draws of it.
+What has been checked against real seasons, and what hasn't, is in [`guillotine/bench/RESULTS.md`](guillotine/bench/RESULTS.md). In short: this week's chop odds are well calibrated, the bid model predicts prices better than the one before it, and the bidding rule's edge over a sensible fixed style is so far only shown in simulation.
 
 ## Web app
 
@@ -33,9 +33,9 @@ python3 -m http.server 8790 --directory web     # then open http://localhost:879
 cd web && node --test test/*.test.js            # tests (Node 22+)
 ```
 
-No build step and no dependencies: plain ES modules, one Web Worker per core the browser reports, less one for the page (Safari reports 4 for anything under 8 cores, so an iPhone gets 3). Add `?cores=N` to the URL to set the number of workers and time one count against another: the sheet's top bar shows the sim time and the count, and the numbers on the sheet are the same on any count. The browser pulls league data, projections and stats straight from Sleeper's public API and caches last season's files in IndexedDB.
+No build step and no dependencies: plain ES modules, one Web Worker per core the browser reports, less one for the page and at most 10 (Safari reports 4 for anything under 8 cores, so an iPhone gets 3). Add `?cores=N` to the URL to set the number of workers and time one count against another: the sheet's top bar shows the sim time and the count, and the numbers on the sheet are the same on any count. The browser pulls league data, projections and stats straight from Sleeper's public API and caches last season's files in IndexedDB.
 
-It's a port of the Python version and checked against it: same results within sim noise, and the cheat sheet HTML is byte-identical to `report.py`'s for the same results. The tests hold every shortcut to that standard: the season engine is replayed against a brute-force count and against plain Monte Carlo, and the auction sims' shared work must not change a number. `node test/check-season.mjs` is the long version of the comparison with plain Monte Carlo, at any size, for after a change to the season sims. On the same 16-core desktop, a full-precision run takes 13 s here (Node, 16 workers) against about 7 minutes in Python.
+It began as a port of the Python version and has moved past it: the exact weekly odds, the bidding rule, $0 pickups and add/drop moves exist only here. The tests hold every shortcut to a plain version of itself: the fast auction engine against a plain one that plays seasons one at a time (`test/reference-dynamic.js`), and the weekly odds against plain sims.
 
 Pushing to `main` runs the tests, stamps every file link with the commit (so browsers never mix cached old files with new ones) and deploys to GitHub Pages.
 

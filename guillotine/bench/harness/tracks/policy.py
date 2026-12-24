@@ -110,7 +110,7 @@ def env():
     ~1e-3 with PYTHONHASHSEED, which would break pairing across runs. Cached per process."""
     if not _ENV:
         import run as core_run
-        from auction import BidModel
+        from bench.harness.auction_oct import BidModel
         from common import League
         from model import PlayerModel
         from sim import Universe

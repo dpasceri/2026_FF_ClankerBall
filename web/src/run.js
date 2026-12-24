@@ -1,33 +1,26 @@
-// Port of guillotine/run.py: run every sim and build the results object (same schema as out/results.json),
-// which report.js renders as the cheat sheet.
-import { BidModel, faabHistory, gain, priceBacktest, pWinCurve, topRivalCdf, topRivalQuantile } from "./auction.js";
-import { addTotals, MIN_GAIN, summarize } from "./dynamic.js";
+// Run every sim and build the results object, which report.js renders as the cheat sheet.
+import { bidCaps, BidModel, faabHistory, gain, poolRanks, priceBacktest, topRivalCdf, topRivalQuantile } from "./auction.js";
+import { dropOrder, FA_DEPTH, faWorth, nextAuction, prepDyn, spreadSE, summarize } from "./dynamic.js";
 import { bestLineup, POS } from "./league.js";
 import { fit, PlayerModel } from "./model.js";
-import { CHUNK, enumerateLineups, GROUP, GROUP_LIVE, GROUPS, Universe } from "./sim.js";
+import { lineupH, planMoney, pointWorth } from "./rule.js";
+import { CHUNK, enumerateLineups, Universe } from "./sim.js";
 import { pyRound, searchsorted } from "./stats.js";
+import { TARGET_SE } from "./week.js";
 
-export const BID_GRID = [0, 10, 20, 30, 45, 60, 80, 100, 125, 150, 165]; // in a $200 league; scaled to the league's FAAB
-export const STRESS = [0.7, 0.3]; // rivals bid ~2x as often (logit +0.7) and ~35% higher (log +0.3)
-// my bid multiplier, fixed: the sweep's cells tie within noise; 0.75x all season held up best (bench/RESULTS.md)
-export const POLICY = { m_early: 0.75, m_late: 0.75, switch_week: 12 };
-// ...unless another style beats it by this many standard errors in this league (unpaired, so conservative; it also
-// guards against picking the luckiest of 16 cells). Tuned leagues tie within noise and keep 0.75x.
-export const SWITCH_Z = 3.0;
-const PATH_CHUNK = 200;
-// Season paths drawn at first. Stratified and recombined (see sim.js), each is worth several plain ones: 3.0 for the
-// number it helps least and 4 to 8 for the value of a pickup, on a 9-team league with 8 weeks to go (10 million paths
-// against plain sims). SEASON_PLAIN is what they replaced and have to match: 640,000 plain paths for every team's odds
-// and my pickups, 320,000 for auction values. Every run measures whether they did (seasonPrecision) and draws more
-// paths, up to SEASON_MAX times as many, when they did not.
-export const SEASON_PATHS = 320_000;
-export const SEASON_PLAIN = [640_000, 320_000];
-const SEASON_MAX = 2.5, CHECK_JOBS = 16; // jobs it takes to measure the error
-export const WEEK0_SIMS = 640_000; // plain sims of this week alone, for this week's own numbers
-// Season paths per bid in the forced-bid grids: four times the 4,000 they were, for half the noise in each bid's win
-// chance. Over 8 reruns of a 9-team league the best bid then held to the dollar for 7 of 12 players (3 of 12 at 4,000)
-// and moved by $20 at most. A player's bids share most of the work (see dynamic.js).
-export const GRID_PATHS = 16_000;
+// This week's own numbers are worked out (week.js), each to a standard error of about TARGET_SE. When too little of the
+// week is left for that, they come from plain sims of the week alone: this many for the odds, and for the lineups
+export const WEEK_SIMS = [640_000, 480_000];
+// Season-with-auctions sims by stage: paths per setting, and the plain paths they have to be worth. Every run measures
+// whether they were (dynamicShort) and draws more, up to PATH_MAX times as many, when they were not.
+export const PATHS = { budgets: { paths: 4096, plain: 10_000 }, power: { paths: 8192, plain: 20_000 }, claims: { paths: 4096, plain: 16_000 } };
+const PATH_JOB = 64, PATH_MAX = 4, CHECK_JOBS = 16; // CHECK_JOBS: jobs it takes to measure the error
+// Pilot seasons per round for my bidding rule (planRule), and how many of them money is priced on. Rules planned from
+// different pilots win within 0.2 points of each other, and so do rules planned from half as many.
+export const PILOT = { rounds: 3, paths: 1024, keep: 512 };
+const PILOT_START = { m_early: 0.75, m_late: 0.75, switch_week: 0 }; // what the first two rounds bid: 0.75x the bid the model expects
+const EXACT_COST = 0.6; // what working the week out costs, in progress units (see runAll)
+const FA_TRY = 4, FA_NOW = 1; // free agents tried in full seasons: the best for the season, and the best cover for this week
 export const PEEK_AT = 0.95; // a rival this likely to be chopped this week makes next week worth a look
 
 /**
@@ -86,168 +79,134 @@ function quantilesFromHist(h, qs) {
   return Object.fromEntries(qs.map((q) => [String(q), searchsorted(c, q) / 2]));
 }
 
-/** pts: [[bid, p_win, se]] sorted by bid -> best bid, walk-away bid, gain vs not bidding. */
-export function summarizeGrid(pts) {
-  const pw = pts.map((p) => p[1]), ext = [pw[0], ...pw, pw[pw.length - 1]];
-  const sm = pw.map((_, i) => 0.25 * ext[i] + 0.5 * ext[i + 1] + 0.25 * ext[i + 2]);
-  let j = 0;
-  sm.forEach((v, i) => { if (v > sm[j]) j = i; });
-  const se = pts.reduce((s, p) => s + p[2], 0) / pts.length;
-  const ok = (lo) => pts.filter((_, i) => sm[i] >= lo).map((p) => p[0]);
-  const good = ok(sm[j] - se);
-  return { grid: pts.map(([b, p, s]) => ({ bid: b, p_win: p, se: s })), best_bid: pts[j][0], best_p_win: sm[j], p_win_if_zero: sm[0],
-    walk_away: Math.max(...ok(sm[0])), good_range: [Math.min(...good), Math.max(...good)] };
-}
-
 const key = (lu) => [...lu].sort().join(",");
 
-/** Season plan for a set of my roster variants (sim.py's SeasonPlan): per-week lineup index rows, plain data for the workers. */
-function seasonPlan(U, teams, rosters, me, variants, { alive0 = null, wi0 = 0 } = {}) {
-  const S = U.lg.slots.length, L = 3 * S, T = teams.length, V = variants.length, W = U.weeks.length;
-  // mine[wi] holds each distinct lineup once and mineOf[wi] maps variants to it: adding a bench-level player
-  // usually leaves the starters and subs unchanged, and an identical lineup scores identically
-  const plan = { S, T, V, me_t: teams.indexOf(me), wi0, opp: {}, mine: {}, mineOf: {}, alive0: new Uint8Array(V * T).fill(1) };
-  if (alive0) alive0.forEach((row, v) => row.forEach((a, t) => { plan.alive0[v * T + t] = a ? 1 : 0; }));
-  for (let wi = wi0; wi < W; wi++) {
-    plan.opp[wi] = new Int32Array(T * L);
-    teams.forEach((t, j) => plan.opp[wi].set(U.lineupIdx(wi, rosters.get(t), U.starters0.get(t)), j * L));
-    const uniq = new Map(), rows = [];
-    plan.mineOf[wi] = Int32Array.from(variants, (r) => {
-      const idx = U.lineupIdx(wi, r, U.starters0.get(me)), k = idx.join();
-      if (!uniq.has(k)) {
-        uniq.set(k, rows.length);
-        rows.push(idx);
-      }
-      return uniq.get(k);
-    });
-    plan.mine[wi] = new Int32Array(rows.length * L);
-    rows.forEach((idx, u) => plan.mine[wi].set(idx, u * L));
-  }
-  return plan;
-}
-
 /**
- * The distinct (starter, sub, sub) slot triples in a set of lineup rows and, per row and slot, which one it is.
- * Variants of my roster share nearly all their slots, so a chunk scores each triple once per week.
+ * Lineups for the sims of this week alone (sim.js's week0Chunk and WeekFill): each team's starters by slot and its
+ * call-up order, and the same for my roster with each variant's extra player (extras: a player id or null each).
  */
-function slotTriples(rows, S, n1) {
-  const L = 3 * S, R = rows.length / L, seen = new Map(), trip = [], of = new Int32Array(R * S);
-  for (let u = 0; u < R; u++)
-    for (let k = 0; k < S; k++) {
-      const a = rows[u * L + k], b1 = rows[u * L + S + k], b2 = rows[u * L + 2 * S + k], key = (a * n1 + b1) * n1 + b2;
-      let j = seen.get(key);
-      if (j === undefined) {
-        seen.set(key, (j = trip.length / 3));
-        trip.push(a, b1, b2);
-      }
-      of[u * S + k] = j;
-    }
-  return [Int32Array.from(trip), of];
+export function weekPlan(U, teams, rosters, me, extras) {
+  const S = U.lg.slots.length, st = (t) => U.starters0.get(t);
+  const starters = (rs) => { const x = new Int32Array(rs.length * S); rs.forEach(([r, s], j) => x.set(U.lineupIdx(0, r, s).subarray(0, S), j * S)); return x; };
+  const withX = extras.map((p) => (p === null ? rosters.get(me) : [...rosters.get(me), p]));
+  return { rows: starters(teams.map((t) => [rosters.get(t), st(t)])), orders: teams.map((t) => U.callOrder(rosters.get(t))),
+    mine: starters(withX.map((r) => [r, st(me)])), mineOrders: withX.map((r) => U.callOrder(r)), extra: Int32Array.from(extras, (p) => (p === null ? -1 : U.ix.get(p))) };
 }
 
 const nChunksOf = (nSims) => Math.max(1, Math.floor(nSims / CHUNK));
 
-/**
- * What a set of season jobs is worth, from the spread of the jobs' own estimates. For every number of any size the
- * variance of the jobs' mean is set against the variance plain[i] plain paths would have had: p(1 - p) / n for odds,
- * and for a pickup's or auction player's value the paired variance, which the jobs count as they go (differs).
- * parts: seasonGroups results; bases[i][v]: the variant that plan i's variant v is valued against.
- * Returns {short, worth}: short is how many times more paths it takes for (a) each kind of number to be 25% more
- * precise than its plain target on average and (b) no team's odds to be measured more than 30% short of it (one
- * number's variance from a few dozen jobs is itself noisy, hence the allowance); 1 or less is enough. worth is the
- * plain paths the teams' odds are worth, on average.
- */
-export function seasonPrecision(parts, bases, plain) {
-  const J = parts.length, T = parts[0].wins.length, W = parts[0].chops.length / T, { seasons, pairs, paths } = parts[0];
-  const spread = (get, n) => { // per entry: the jobs' mean and the variance of that mean
-    const m = new Float64Array(n), v = new Float64Array(n);
-    for (const p of parts) for (let i = 0; i < n; i++) { const x = get(p, i); m[i] += x; v[i] += x * x; }
-    for (let i = 0; i < n; i++) { m[i] /= J; v[i] = Math.max(v[i] / J - m[i] * m[i], 0) / (J - 1); }
-    return [m, v];
-  };
-  const kinds = []; // per kind of number: its ratios of variance to the plain target's
-  const odds = [];
-  const [cm, cv] = spread((p, i) => p.chops[i] / seasons, T * W), [wm, wv] = spread((p, i) => p.wins[i] / seasons, T);
-  const add = (list, p, v, n) => { if (p > 0.005 && p < 0.995) list.push((v * n) / (p * (1 - p))); };
-  for (let i = 0; i < T * W; i++) if (i % W > 0) add(odds, cm[i], cv[i], plain[0]); // this week's odds come from week0Chunk
-  for (let t = 0; t < T; t++) add(odds, wm[t], wv[t], plain[0]);
-  kinds.push(odds);
-  bases.forEach((base, pi) => {
-    const V = base.length, levels = [], values = [];
-    const [lm, lv] = spread((p, v) => p.plans[pi].wins[v] / pairs, V), [dm, dv] = spread((p, v) => (p.plans[pi].wins[v] - p.plans[pi].wins[base[v]]) / pairs, V);
-    for (let v = 0; v < V; v++) {
-      if (base[v] === v) { if (pi > 0) add(levels, lm[v], lv[v], plain[pi]); continue; } // my win odds in an auction's case
-      const q = parts.reduce((a, p) => a + p.plans[pi].differs[v], 0) / (J * paths), plainVar = q - dm[v] * dm[v];
-      if (q > 1e-3 && plainVar > 0) values.push((dv[v] * plain[pi]) / plainVar);
-    }
-    kinds.push(levels, values);
-  });
-  const mean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
-  let short = odds.length ? Math.max(...odds) / 1.3 : 0;
-  for (const k of kinds) if (k.length) short = Math.max(short, mean(k) / 0.8);
-  return { short, worth: odds.length ? plain[0] / mean(odds) : null };
+/** Standard error of odds counted over N plain sims. */
+const seOf = (count, N) => Math.sqrt(((count / N) * (1 - count / N)) / N);
+
+/** This week worked out for the lineups under `key` (week.js's thisWeek), a single job; null if it has to be simulated. */
+async function workOut(pool, key, k, onDone) {
+  return (await pool.map("exact", [{ plan: key, seed: 5, target: TARGET_SE * Math.sqrt(k) }], onDone))[0];
 }
 
 /**
- * Season sims on the plans the pool holds under `keys`, all on the same draws (sim.js's seasonGroups), in groups of K
- * paths: nPaths of them, then more while seasonPrecision finds them short of the plain paths in `plain`. Returns
- * {N, worth, chop(t, w), win(t)} for every team with my roster as it is, and plans: per plan {win(v)} for my roster variants.
+ * This week alone on the plan under `key`: {N, se, chop(t), firstOut(v), lineHist, myHist}. N is the number of
+ * plain sims (week0Chunk) behind them, null when they were worked out; se is the largest standard error of a team's odds.
  */
-export async function runSeason(pool, keys, nPaths, seed, K, bases, plain, onDone = () => {}) {
-  const G = (GROUPS * GROUP) / K, nJobs = Math.max(1, Math.round(nPaths / (G * K)));
-  let parts = [];
-  const more = async (n) => { parts = parts.concat(await pool.map("season", Array.from({ length: n }, (_, i) => ({ plans: keys, ci: parts.length + i, G, K, seed })), onDone)); };
-  await more(nJobs);
-  let check = parts.length >= CHECK_JOBS ? seasonPrecision(parts, bases, plain) : null; // too few jobs (a quick run): not measured
-  for (let round = 0; round < 3 && check; round++) {
-    const want = Math.min(Math.ceil(parts.length * check.short), Math.round(nJobs * SEASON_MAX));
-    if (want <= parts.length) break;
-    await more(want - parts.length);
-    check = seasonPrecision(parts, bases, plain);
-  }
-  const add = (get) => parts.reduce((a, p) => { get(p).forEach((x, i) => { a[i] += x; }); return a; }, new Float64Array(get(parts[0]).length));
-  const tot = (k) => parts.reduce((s, p) => s + p[k], 0);
-  const chops = add((p) => p.chops), wins = add((p) => p.wins), seasons = tot("seasons"), pairs = tot("pairs"), W = chops.length / wins.length;
-  return { N: tot("paths"), worth: check && check.worth !== null ? Math.round(check.worth) : null, short: check ? check.short : null,
-    chop: (t, w) => chops[t * W + w] / seasons, win: (t) => wins[t] / seasons,
-    plans: keys.map((_, i) => { const w = add((p) => p.plans[i].wins); return { win: (v) => w[v] / pairs }; }) };
-}
-
-/** This week alone on the plan under `key`, plain sims (sim.js's week0Chunk): {N, chop(t), firstOut(v), lineHist, myHist}. */
-async function runWeek0(pool, key, nSims, seed, onDone) {
-  const nChunks = nChunksOf(nSims), N = nChunks * CHUNK;
+async function runWeek0(pool, key, k, seed, prog) {
+  const x = await workOut(pool, key, k, prog(EXACT_COST));
+  if (x) return { N: null, se: Math.max(...x.se), chop: (t) => x.chops[t], firstOut: (v) => x.p[v], lineHist: x.lineHist, myHist: x.myHist };
+  const nChunks = nChunksOf(WEEK_SIMS[0] / k), N = nChunks * CHUNK, onDone = prog(0.05, nChunks);
   const parts = await pool.map("week0", Array.from({ length: nChunks }, (_, ci) => ({ plan: key, ci, C: CHUNK, seed })), onDone);
   const add = (k) => parts.reduce((a, p) => { p[k].forEach((x, i) => { a[i] += x; }); return a; }, new Float64Array(parts[0][k].length));
   const chops = add("chops"), out = add("firstOut");
-  return { N, chop: (t) => chops[t] / N, firstOut: (v) => out[v] / N, lineHist: add("lineHist"), myHist: add("myHist") };
+  return { N, se: Math.max(...chops.map((x) => seOf(x, N))), chop: (t) => chops[t] / N, firstOut: (v) => out[v] / N, lineHist: add("lineHist"), myHist: add("myHist") };
 }
 
-async function runWeek(pool, key, V, nSims, seed, onDone) {
-  const nChunks = nChunksOf(nSims);
+/** My lineups this week, under `key`: {N, and p_chop, its standard error se, mean, sd per lineup}, N as in runWeek0. */
+async function runWeek(pool, key, V, k, seed, simulate, prog) {
+  const x = simulate ? null : await workOut(pool, key, k, prog(EXACT_COST));
+  if (x) return { N: null, p_chop: x.p, se: x.seRow, mean: x.mean, sd: x.sd };
+  const nChunks = nChunksOf(WEEK_SIMS[1] / k), onDone = prog(0.05, nChunks);
   const parts = await pool.map("week", Array.from({ length: nChunks }, (_, ci) => ({ plan: key, ci, C: CHUNK, seed })), onDone);
   const N = nChunks * CHUNK, p = new Float64Array(V), m = new Float64Array(V), q = new Float64Array(V);
   for (const x of parts) for (let v = 0; v < V; v++) { p[v] += x.chopped[v]; m[v] += x.s1[v]; q[v] += x.s2[v]; }
-  return { N, p_chop: [...p].map((x) => x / N), mean: [...m].map((x) => x / N), sd: [...q].map((x, v) => Math.sqrt(Math.max(x / N - (m[v] / N) ** 2, 0))) };
+  return { N, p_chop: p.map((x) => x / N), se: p.map((x) => seOf(x, N)), mean: m.map((x) => x / N), sd: q.map((x, v) => Math.sqrt(Math.max(x / N - (m[v] / N) ** 2, 0))) };
 }
 
-/** How the settings of a dynamic stage are split into jobs: [chunks, groups of settings]. */
-function pathJobs(nSettings, nPaths, size) {
-  const nChunks = Math.max(1, Math.floor(nPaths / PATH_CHUNK));
-  return [nChunks, Math.max(1, Math.min(nSettings, Math.ceil((3 * size) / nChunks)))];
+const pathJobs = (nPaths) => Math.max(1, Math.round(nPaths / PATH_JOB));
+
+/**
+ * How many times more jobs it takes for a stage's win chances (every team's, for a setting that follows them all) to be
+ * as precise, on average, as nPlain plain paths would make them: 1 or less is enough. parts: the jobs' results.
+ */
+export function dynamicShort(settings, parts, nPlain) {
+  const ratio = [], add = (get) => {
+    const xs = parts.map((p) => get(p)), p = xs.reduce((a, x) => a + x, 0) / xs.length;
+    if (p > 0.005 && p < 0.995) ratio.push((spreadSE(xs) ** 2 * nPlain) / (p * (1 - p)));
+  };
+  settings.forEach((st, i) => { if (st.track_all) parts[0][i].win_by.forEach((_, t) => add((p) => p[i].win_by[t] / p[i].n)); else add((p) => p[i].wins / p[i].n); });
+  return ratio.length ? ratio.reduce((a, x) => a + x, 0) / ratio.length : 0;
 }
 
-/** dynamic.run: P(win) etc. per setting. Same chunk index = same draws, so settings share random numbers. */
-async function runDynamic(pool, settings, nPaths, seed, onDone) {
-  const [nChunks, nGroups] = pathJobs(settings.length, nPaths, pool.size);
-  // blocks of neighbors: a player's bid grid stays in one job, where its bids share work (see dynamic.js)
-  const per = Math.ceil(settings.length / nGroups);
-  const groups = Array.from({ length: nGroups }, (_, g) => settings.map((_, i) => i).filter((i) => Math.floor(i / per) === g)).filter((g) => g.length);
-  const jobs = [];
-  for (let ci = 0; ci < nChunks; ci++) for (const grp of groups) jobs.push({ ci, C: PATH_CHUNK, seed, settings: grp.map((i) => settings[i]), grp });
-  const parts = await pool.map("paths", jobs.map(({ grp, ...j }) => j), onDone);
-  const acc = new Array(settings.length);
-  parts.forEach((r, k) => jobs[k].grp.forEach((i, j) => { acc[i] = addTotals(acc[i] && [acc[i]], [r[j]])[0]; }));
-  return summarize(settings, acc);
+/** The paths jobs' results for some settings, all on the same draws. {paths, plain}: see PATHS. */
+async function runPaths(pool, settings, { paths, plain }, seed, onDone = () => {}) {
+  const nJobs = pathJobs(paths), C = Math.min(PATH_JOB, Math.ceil(paths));
+  let parts = [];
+  const more = async (n) => { parts = parts.concat(await pool.map("paths", Array.from({ length: n }, (_, i) => ({ ci: parts.length + i, C, seed, settings })), onDone)); };
+  await more(nJobs);
+  for (let round = 0; round < 3 && nJobs >= CHECK_JOBS; round++) { // a quick run has too few jobs to measure
+    const want = Math.min(Math.ceil(parts.length * dynamicShort(settings, parts, plain)), nJobs * PATH_MAX);
+    if (want <= parts.length) break;
+    await more(want - parts.length);
+  }
+  return parts;
+}
+
+/** P(win) etc. per setting (dynamic.js's summarize). */
+export const runDynamic = async (pool, settings, size, seed, onDone) => summarize(settings, await runPaths(pool, settings, size, seed, onDone));
+
+/**
+ * My bidding rule for this league (rule.js), as a setting for the paths jobs. Round 0 of the pilots only measures what more
+ * points are worth and who would be starting; each later round prices money on the auctions seen, measures those two again,
+ * and is played by the rule the one before gave. k divides the pilots.
+ */
+export async function planRule(pool, W, budget, k = 1, seed = 31, onDone = () => {}) {
+  const nJobs = pathJobs(PILOT.paths / k), keep = Math.max(1, Math.round((PATH_JOB * PILOT.keep) / PILOT.paths));
+  let setting = { ...PILOT_START, budget }, gain = null, H = null;
+  for (let r = 0; r <= PILOT.rounds; r++) {
+    const parts = await pool.map("pilot", Array.from({ length: nJobs }, (_, ci) => ({ ci, C: PATH_JOB, seed: seed + r, setting, gain, H, keep: r ? keep : 0 })), onDone);
+    const byWeek = (get) => Array.from({ length: W }, (_, w) => parts.flatMap((p) => get(p)[w]));
+    if (r > 0) setting = { budget, money: { id: `round ${r}`, B: budget, M: planMoney(parts.flatMap((p) => p.auctions), W, budget), gain, H } };
+    gain = pointWorth(byWeek((p) => p.margins));
+    H = lineupH(byWeek((p) => p.weak));
+  }
+  return setting;
+}
+
+/**
+ * The next auctions' claims, each as a set, and the free-agent moves, all on the same seasons.
+ * auctions: [{cond, claims: Map player -> bid, plist}], played with all the claims and with none (I still take whoever is left
+ * at $0). moves: [{add, drop}] of player ids, drop null with a spot open, played against my roster as it is.
+ * Returns {paths, auctions: [{gain, se, spend, get: Map player -> the chance I get him}], moves: with gain and se, best first}.
+ */
+async function scoreClaims(pool, rule, mine, auctions, moves, ix, size, seed, onDone) {
+  const settings = auctions.flatMap(({ cond, claims, plist }) => {
+    const none = Object.fromEntries(plist.map((p) => [p, 0]));
+    return [{ ...rule, ...cond, force: { ...none, ...Object.fromEntries(claims) }, trace: true }, { ...rule, ...cond, force: none }];
+  });
+  const m0 = settings.length;
+  if (moves.length) settings.push(rule, ...moves.map(({ add, drop }) => ({ ...rule, roster: [...mine.filter((p) => p !== drop), add] })));
+  if (!settings.length) return { paths: 0, auctions: [], moves: [] };
+  const parts = await runPaths(pool, settings, size, seed, onDone), n = parts.reduce((a, p) => a + p[0].n, 0);
+  const over = (i, j) => { // setting i's win chance over setting j's, paired by job
+    const d = parts.map((p) => (p[i].wins - p[j].wins) / p[i].n);
+    return { gain: d.reduce((a, x) => a + x, 0) / d.length, se: spreadSE(d) };
+  };
+  return { paths: n, moves: moves.map((m, i) => ({ ...m, ...over(m0 + 1 + i, m0) })).sort((a, b) => b.gain - a.gain),
+    auctions: auctions.map(({ claims }, q) => {
+      const at = new Map([...claims.keys()].map((p) => [String(ix.get(p)), p])), get = new Map([...claims.keys()].map((p) => [p, 0]));
+      let spend = 0;
+      for (const p of parts) for (const [won, [seasons, dollars]] of Object.entries(p[2 * q].sets)) {
+        spend += dollars / n;
+        for (const i of won.split("+")) if (at.has(i)) get.set(at.get(i), get.get(at.get(i)) + seasons / n);
+      }
+      return { ...over(2 * q, 2 * q + 1), spend, get };
+    }) };
 }
 
 /**
@@ -265,13 +224,13 @@ export async function runAll(lg, pool, { k = 1, onStage = () => {}, onProgress =
   const STAGES = 5;
   const stage = (name) => onStage(name, stageNo++, STAGES);
   const tick = (name) => { timings[name] = pyRound((Date.now() - t0) / 1000, 1); };
-  // progress is by rough job cost: a season chunk-week is 1, a paths job W * (2 * settings + 4), a bid curve 0.01
+  // progress is by rough job cost: a paths job is 0.05 + 0.015 per setting, a bid curve 0.01.
+  // Jobs that weren't planned for (n of them) are added as they are queued
   let planned = 0, done = 0;
-  const prog = (cost) => () => { done += cost; onProgress(done, planned); };
-  const pathCost = (nSet, nPaths) => { const [nc, ng] = pathJobs(nSet, nPaths, pool.size); return [nc * ng, (PATH_CHUNK / CHUNK) * (2 * Math.ceil(nSet / ng) + 4)]; };
+  const prog = (cost, n = 0) => { planned += cost * n; return () => { done += cost; onProgress(done, planned); }; };
+  const size = (stage) => ({ paths: PATHS[stage].paths / k, plain: PATHS[stage].plain / k }), pathCost = (nSet, stage) => [pathJobs(size(stage).paths), 0.05 + 0.015 * nSet];
 
   stage("Fitting the player and bid models");
-  const grid = [...new Set(BID_GRID.map((b) => pyRound((b * lg.budget) / 200)))].sort((a, b) => a - b);
   const { model, report: modelReport } = fit(lg);
   const pm = new PlayerModel(model);
   const bm = new BidModel(lg);
@@ -289,88 +248,63 @@ export async function runAll(lg, pool, { k = 1, onStage = () => {}, onProgress =
   const pendPool = ((pending || {}).pool || []).filter((p) => rosSum(p, weeks) > 0);
   const U = new Universe(lg, pm, [...teams.flatMap((t) => ros.get(t)), ...fas, ...pendPool], weeks);
   const days = gameDays(lg);
-  const L = 3 * lg.slots.length;
+  const S = lg.slots.length, L = 3 * S;
 
-  // 1. static season: base + every free agent added to my roster
-  const variants = [ros.get(me), ...fas.map((f) => [...ros.get(me), f])];
-  // 3. the next auction's cases: the pending one, or each rival chopped this week (ordered by P(chop) once S is in)
-  let cases, win0, wLo, bidLeg;
-  if (pending) {
-    cases = [[pending.rid, pendPool]];
-    [win0, wLo, bidLeg] = [0, lg.week, lg.week - 1];
-  } else {
-    cases = teams.filter((t) => t !== me).map((t) => [t, ros.get(t).filter((i) => rosSum(i, weeks.slice(1)) > 0)]);
-    [win0, wLo, bidLeg] = [1, lg.week + 1, lg.week];
-  }
-  const var2 = [], alive2 = [], lab2 = [];
-  for (const [kk, plist] of cases) {
-    const mask = teams.map((t) => t !== kk);
-    var2.push(ros.get(me)); alive2.push(mask); lab2.push([kk, null]);
-    for (const i of plist) { var2.push([...ros.get(me), i]); alive2.push(mask); lab2.push([kk, i]); }
-  }
-  const vOf = new Map(cases.map(([kk]) => [kk, new Map()])); // case, player -> variant
-  lab2.forEach(([kk, i], v) => vOf.get(kk).set(i, v));
-  // 4. season with auctions: shared inputs
+  // the next auction's cases: the one on waivers, or each rival chopped this week
+  const cases = pending ? [[pending.rid, pendPool]] : teams.filter((t) => t !== me).map((t) => [t, ros.get(t).filter((i) => rosSum(i, weeks.slice(1)) > 0)]);
+  const wLo = pending ? lg.week : lg.week + 1;
+  // season with auctions: shared inputs
   const B = lg.faab(me);
   const base = { me, teams, rosters: Object.fromEntries([...ros]), budget: Object.fromEntries(teams.map((t) => [t, lg.faab(t)])),
-    pending_pool: pending && pendPool.length ? pendPool : null, weeks, S: lg.slots.length, week0Idx: null };
+    pending_pool: pending && pendPool.length ? pendPool : null, weeks, week0Idx: null };
   if (U.locked.size && !base.pending_pool) {
     base.week0Idx = new Int32Array(teams.length * L);
     teams.forEach((t, j) => base.week0Idx.set(U.lineupIdx(0, ros.get(t), U.starters0.get(t)), j * L));
   }
+  // the best free agents each week, by position: what a team can start without a bid. With no auction to come before it, this
+  // week is played with the rosters as they are, like its chop odds: whom to add for it is the question, not a given
+  base.fa = U.proj.map((pw, wi) => POS.map((P) => (wi === 0 && !base.pending_pool ? [] : fas).map((f) => U.ix.get(f)).filter((i) => U.pos[i] === P && pw[i] > 0)
+    .sort((a, b) => pw[b] - pw[a]).slice(0, FA_DEPTH)));
   const ix = U.ix, posIdx = Int8Array.from(U.pos, (p) => (POS.includes(p) ? POS.indexOf(p) : POS.length)); // POS.length: no slot takes it
   const rosVal = U.proj.map((_, wi) => { const s = new Float64Array(U.n); for (let w = wi; w < U.proj.length; w++) U.proj[w].forEach((x, i) => { s[i] += x; }); return s; });
   rosVal.push(new Float64Array(U.n));
+  const spots = lg.league.roster_positions.filter((s) => s !== "IR").length; // injured reserve comes on top, for who is on it
   const ctx = { me, bm: bm.params(), slots: lg.slots, ix, posIdx, proj: U.proj, rosVal,
-    maxRoster: lg.league.roster_positions.length + (lg.league.settings.reserve_slots || 0) };
-  const sweep = [];
-  for (const a of [0.5, 0.75, 1.0, 1.5]) for (const b of [0.75, 1.0, 1.5, 2.0]) sweep.push({ m_early: a, m_late: b, switch_week: 12, budget: B });
+    spots, reserve: teams.flatMap((t) => lg.rosters.get(t).reserve || []).filter((p) => U.ix.has(p)) };
 
-  // Everything that needs only the league and the models is queued now, in this order: the season sims, the
-  // aggression sweep, then the static auction sims (a variant's result doesn't depend on its place in the plan)
-  const plan1 = seasonPlan(U, teams, ros, me, variants), plan2 = seasonPlan(U, teams, ros, me, var2, { alive0: alive2, wi0: win0 });
+  // This week and the pilots of my bidding rule need only the league and the models: they are queued now
+  const now0 = weekPlan(U, teams, ros, me, [null, ...fas]);
   await pool.set("U", U.data());
-  await pool.set("plan", plan1);
+  await pool.set("now", { S, T: teams.length, V: 1 + fas.length, me_t: meT, now: now0 });
   await pool.set("dyn", { ctx, base });
-  await pool.set("plan2", plan2);
-  const nS = Math.max(1, Math.round(SEASON_PATHS / k / (GROUPS * GROUP))), cS = (W * GROUPS * GROUP) / CHUNK;
-  const nW0 = nChunksOf(WEEK0_SIMS / k);
-  const nW8 = nChunksOf(480_000 / k), nCurves = lab2.length - cases.length;
-  const [nD1, cD1] = pathCost(sweep.length, 10_000 / k), [nD2, cD2] = pathCost(12, 10_000 / k), [nP, cP] = pathCost(2, 20_000 / k);
-  const [nD3, cD3] = pathCost(pending ? 6 * grid.length : 12 * grid.length + grid.length, GRID_PATHS / k);
-  planned = nS * cS + nW0 * 0.15 + nW8 * 0.3 + nCurves * 0.01 + nD1 * cD1 + nD2 * cD2 + nP * cP + nD3 * cD3;
-  stage("Season sims");
-  // what each variant is valued against: my roster as it is, with the same rivals
-  const bases = [new Int32Array(variants.length), Int32Array.from(lab2, ([kk]) => vOf.get(kk).get(null))];
-  const S_p = runSeason(pool, ["plan", "plan2"], SEASON_PATHS / k, 1, U.locked.size ? GROUP_LIVE : GROUP, bases, SEASON_PLAIN.map((n) => n / k), prog(cS));
-  const now_p = runWeek0(pool, "plan", WEEK0_SIMS / k, 5, prog(0.15)); // this week's own numbers
-  const D1_p = runDynamic(pool, sweep, 10_000 / k, 11, prog(cD1));
-
-  const S = await S_p, [S1, S2] = S.plans, now = await now_p; // S1, S2: my roster + a free agent, + a player from the next auction
-  tick("season sim (static, base + FA adds)");
+  const nCurves = cases.reduce((a, [, list]) => a + list.length, 0), nPilot = pathJobs(PILOT.paths / k) * (PILOT.rounds + 1);
+  const [nB, cB] = pathCost(1 + budgetSteps(lg.budget).length + 1, "budgets"), [nP, cP] = pathCost(2, "power"), [nC, cC] = pathCost(pending ? 8 : 14, "claims");
+  planned = 2 * EXACT_COST + nCurves * 0.01 + nPilot * 0.08 + nB * cB + nP * cP + nC * cC;
+  stage("This week");
+  const now_p = runWeek0(pool, "now", k, 5, prog), rule_p = planRule(pool, W, B, k, 31, prog(0.08));
+  const now = await now_p;
+  tick("this week's odds");
   const standings = teams.map((t, j) => {
     const lu = bestLineup(lg.slots, ros.get(t).map((p) => [lg.projPts(p, lg.week), p, lg.pos(p)]));
     const st = lg.rosters.get(t).settings;
-    let c = 0;
-    return { rid: t, owner: lg.owner(t), faab: lg.faab(t), me: t === me, p_chop_now: now.chop(j), p_win: S.win(j),
-      survival: weeks.map((_, w) => 1 - (c += w ? S.chop(j, w) : now.chop(j))),
+    return { rid: t, owner: lg.owner(t), faab: lg.faab(t), me: t === me, p_chop_now: now.chop(j),
       proj_now: pyRound(lu.reduce((s, [, p]) => s + (p ? lg.projPts(p, lg.week) : 0), 0), 1),
       season_pts: pyRound((st.fpts || 0) + (st.fpts_decimal || 0) / 100, 1) };
   });
   const reserve = new Set(lg.rosters.get(me).reserve || []);
   const nActive = ros.get(me).filter((p) => !reserve.has(p)).length;
-  const openSpots = Math.max(0, lg.league.roster_positions.filter((s) => s !== "IR").length - nActive);
-  const faRows = fas.map((f, i) => ({
-    pid: f, player: lg.label(f), pos: lg.pos(f), day: days[f] ?? null, proj_now: pyRound(lg.projPts(f, lg.week), 1),
-    ros_avg: pyRound(rosSum(f, weeks) / weeks.length, 1), d_win: S1.win(i + 1) - S1.win(0),
-    d_survive_now: now.firstOut(0) - now.firstOut(i + 1), inj: lg.info[f].inj,
-  })).sort((a, b) => b.d_win - a.d_win);
+  const openSpots = Math.max(0, spots - nActive);
+  const coverNow = fas.map((f, i) => [f, now.firstOut(0) - now.firstOut(i + 1)]).sort((a, b) => b[1] - a[1]); // how much each cuts my chop risk this week
 
-  // 2. this week's lineup: every legal starting lineup, scored on the same draws (small jobs, so they go last and
-  // fill the tail of the bid grids)
-  const bestFa = [...faRows].sort((a, b) => b.d_survive_now - a.d_survive_now).slice(0, 1).filter((r) => r.d_survive_now > 0).map((r) => r.pid);
+  // this week's lineup: every legal starting lineup, against the same rivals
+  const bestFa = coverNow.slice(0, 1).filter(([, d]) => d > 0).map(([f]) => f);
   const poolMe = [...ros.get(me), ...bestFa];
   const lineups = enumerateLineups(U, 0, poolMe, lg.slots, U.starters0.get(me) ?? null);
+  const canFill = lineups.some((lu) => !lu.some((p) => bestFa.includes(p))); // can my own roster fill every spot?
+  if (!canFill) { // no: the best I can start leaves one open
+    const lu = Array.from(now0.rows.subarray(meT * S, (meT + 1) * S)).filter((i) => i < U.n).map((i) => U.pids[i]);
+    if (lu.length) lineups.push(lu);
+  }
   let current = null;
   if (lg.week in lg.matchups) {
     const m = lg.matchups[lg.week].find((m) => m.roster_id === me);
@@ -379,31 +313,33 @@ export async function runAll(lg, pool, { k = 1, onStage = () => {}, onProgress =
       if (!lineups.some((lu) => key(lu) === key(current))) lineups.push(current);
     }
   }
-  const oppIdx = new Int32Array(teams.length * L), myIdx = new Int32Array(lineups.length * L);
-  teams.forEach((t, j) => oppIdx.set(U.lineupIdx(0, ros.get(t), U.starters0.get(t)), j * L));
   // the free agent is only on my roster (and so only a bench fallback) in the lineups that add him
-  lineups.forEach((lu, v) => myIdx.set(U.fixedLineupIdx(0, lu, lu.some((p) => bestFa.includes(p)) ? poolMe : ros.get(me)), v * L));
-  const [trip, mineTrip] = slotTriples(myIdx, lg.slots.length, U.n + 1);
-  const weekSet = pool.set("week", { S: lg.slots.length, T: teams.length, V: lineups.length, me_t: meT, opp: oppIdx, mine: myIdx, trip, mineTrip });
+  const mineRows = new Int32Array(lineups.length * S);
+  lineups.forEach((lu, v) => mineRows.set(U.fixedLineupIdx(0, lu, ros.get(me)).subarray(0, S), v * S));
+  const weekSet = pool.set("week", { S, T: teams.length, V: lineups.length, me_t: meT, rows: now0.rows, orders: now0.orders,
+    mine: mineRows, mineOrders: [U.callOrder(ros.get(me)), U.callOrder(poolMe)], mineOf: Uint8Array.from(lineups, (lu) => (lu.some((p) => bestFa.includes(p)) ? 1 : 0)) });
+  const W8_p = runWeek(pool, "week", lineups.length, k, 2, now.N !== null, prog).then((d) => { tick(`this week's lineups (${lineups.length})`); return d; });
 
-  // 3. rival bid curves (exact, see topRivalCdf), on the main thread while the workers are busy. Cases go most to
+  // rival bid curves (exact, see topRivalCdf), on the main thread while the workers are busy. Cases go most to
   // least likely chopped.
-  stage("Auction values");
+  stage("Rival bids");
   if (!pending) cases.sort((a, b) => now.chop(teams.indexOf(b[0])) - now.chop(teams.indexOf(a[0])));
   const curveOf = new Map(); // case -> player -> the row's bid-curve fields
   const gcache = new Map(); // weakest starters per roster and week, shared by every player's gain
   for (const [kk, plist] of cases) {
-    const others = new Map(teams.filter((t) => t !== me && t !== kk).map((t) => [t, lg.faab(t)]));
+    const others = bidCaps(new Map(teams.filter((t) => t !== kk).map((t) => [t, lg.faab(t)])));
     const rows = new Map();
     await new Promise((ok) => setTimeout(ok, 0)); // let worker results through and keep the page responsive
-    for (const i of plist) {
-      const gains = new Map([...others.keys()].map((t) => [t, gain(lg, ros.get(t), i, wLo, wLo + 3, gcache)]));
-      const cdf = topRivalCdf(bm, others, gains, bidLeg), curve = pWinCurve(cdf, lg.faab(me));
+    const gainOf = new Map([...others.keys()].map((t) => [t, plist.map((i) => gain(lg, ros.get(t), i, wLo, wLo + 3, gcache))]));
+    const rank = poolRanks(plist.map((_, j) => [...gainOf].reduce((s, [t, g]) => (lg.faab(t) > 0 ? s + g[j] : s), 0)));
+    others.delete(me);
+    for (const [j, i] of plist.entries()) {
+      const gains = new Map([...others.keys()].map((t) => [t, gainOf.get(t)[j]]));
+      const cdf = topRivalCdf(bm, others, gains, rank[j]);
       rows.set(i, {
-        gain_me: pyRound(gain(lg, ros.get(me), i, wLo, wLo + 3, gcache), 2),
+        gain_me: pyRound(gainOf.get(me)[j], 2),
         rival_top: Object.fromEntries([0.5, 0.8, 0.9, 0.95].map((q) => [String(q), topRivalQuantile(cdf, q)])),
         p_no_rival_bid: cdf[0],
-        p_beat_rivals: Object.fromEntries(grid.filter((b) => b <= lg.faab(me)).map((b) => [String(b), curve[b]])),
         rival_gains: [...gains].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([t, g]) => ({ owner: lg.owner(t), gain: pyRound(g, 2), faab: lg.faab(t) })),
       });
       prog(0.01)();
@@ -411,60 +347,54 @@ export async function runAll(lg, pool, { k = 1, onStage = () => {}, onProgress =
     curveOf.set(kk, rows);
   }
 
-  // 4. season with auctions: aggression sweep, then value of a dollar and the stress test
-  stage("Bidding styles");
-  const D1 = await D1_p;
-  tick("dynamic: aggression sweep");
-  const best = D1.reduce((x, y) => (y.p_win > x.p_win ? y : x));
-  let pol = { ...POLICY };
-  let used = D1.find((d) => d.m_early === pol.m_early && d.m_late === pol.m_late);
-  if (best.p_win - used.p_win > SWITCH_Z * Math.hypot(best.se, used.se)) {
-    pol = Object.fromEntries(Object.keys(POLICY).map((k) => [k, best[k]]));
-    used = best;
-  }
+  // season with auctions: my rule, then the value of a dollar under it
+  stage("Bidding rule");
+  const rule = await rule_p;
+  tick("bidding rule");
   const budgets = [...new Set([B, 0, ...budgetSteps(lg.budget).map((d) => Math.max(B - d, 0))])].sort((a, b) => b - a);
-  const budSet = [...budgets.map((b) => ({ ...pol, budget: b })), ...budgets.map((b) => ({ ...pol, budget: b, rival_boost: STRESS }))];
-  const D2_p = runDynamic(pool, budSet, 10_000 / k, 12, prog(cD2)).then((d) => { tick("dynamic: budget curve (+ stress test)"); return d; });
-  // 4b. power rankings: play every path to the end and record who wins
-  const P_p = runDynamic(pool, [{ ...pol, budget: B, track_all: true, fitted_me: true }, { ...pol, budget: B, track_all: true }], 20_000 / k, 21, prog(cP))
-    .then((d) => { tick("dynamic: power rankings"); return d; });
+  const D2_p = runDynamic(pool, budgets.map((b) => ({ ...rule, budget: b })), size("budgets"), 12, prog(cB)).then((d) => { tick("value of a dollar"); return d; });
+  // power rankings: play every path to the end and record who wins
+  const P_p = runDynamic(pool, [{ budget: B, track_all: true, fitted_me: true }, { ...rule, track_all: true }], size("power"), 21, prog(cP))
+    .then((d) => { tick("power rankings"); return d; });
 
-  // 3, continued: the static value of each player in the next auction
-  const baseWin = new Map(cases.map(([kk]) => [kk, S2.win(vOf.get(kk).get(null))]));
-  const scen = cases.map(([kk, plist]) => {
-    const rows = plist.map((i) => {
-      const c = curveOf.get(kk).get(i);
-      return { pid: i, player: lg.label(i), pos: lg.pos(i), inj: (lg.info[i] || {}).inj ?? null, gain_me: c.gain_me,
-        d_win_static: S2.win(vOf.get(kk).get(i)) - baseWin.get(kk), rival_top: c.rival_top, p_no_rival_bid: c.p_no_rival_bid,
-        p_beat_rivals: c.p_beat_rivals, rival_gains: c.rival_gains };
-    });
-    rows.sort((a, b) => b.d_win_static - a.d_win_static);
+  // the claims: what the rule bids on everyone in the next auction (every roster is known there), and what the set is worth.
+  // And the free agents, as moves I could make: the players with the most to add to my lineups, for the one they miss least
+  stage("Claims");
+  const env0 = prepDyn(U.data(), { ctx, base }), pids = [...ix.keys()], active = ros.get(me).filter((p) => !reserve.has(p)).map((p) => ix.get(p));
+  const scen = cases.map(([kk, plist], c) => {
+    const bids = !plist.length || (!pending && (c >= 4 || (c > 0 && now.chop(teams.indexOf(kk)) < 0.005))) ? null : new Map(nextAuction(env0, rule, pending ? null : kk).map((x) => [pids[x.i], x]));
+    const rows = plist.map((i) => ({ pid: i, player: lg.label(i), pos: lg.pos(i), inj: (lg.info[i] || {}).inj ?? null, ...curveOf.get(kk).get(i), ...(bids ? { worth: bids.get(i).v, bid: bids.get(i).bid } : {}) }));
+    rows.sort((a, b) => (b.bid ?? 0) - (a.bid ?? 0) || (b.worth ?? 0) - (a.worth ?? 0) || b.gain_me - a.gain_me || rosSum(b.pid, weeks) - rosSum(a.pid, weeks));
     // an assumed chop (a peek at next week) is still an "if", at the odds the week under way gave it
     const sc = { rid: kk, owner: lg.owner(kk), known: !!pending && !pending.assumed,
-      p_chop: pending ? (pending.assumed ? pending.p_chop : 1.0) : now.chop(teams.indexOf(kk)), base_win: baseWin.get(kk), players: rows };
+      p_chop: pending ? (pending.assumed ? pending.p_chop : 1.0) : now.chop(teams.indexOf(kk)), players: rows };
     if (pending && pending.assumed) sc.assumed = true;
     return sc;
   });
-  tick(`auction values, static (${var2.length} variants)`);
+  const next = scen.filter((sc) => sc.players.length && sc.players[0].bid !== undefined).map((sc) => ({ sc, cond: pending ? {} : { chopped0: sc.rid },
+    plist: sc.players.map((r) => r.pid), claims: new Map(sc.players.filter((r) => r.bid > 0).map((r) => [r.pid, r.bid])) }));
+  // (in a week under way the worth of a pickup starts next week; what he does this week is in coverNow)
+  const worth = faWorth(env0, rule, fas.map((f) => ix.get(f)), U.locked.size ? 1 : 0), ranked = fas.map((f, i) => [f, worth[i]]).sort((a, b) => b[1] - a[1]);
+  // whom to drop for him: the one my lineups miss least, but not who comes in this week if a tagged starter sits (a free
+  // agent can do that only once there has been an auction, see base.fa)
+  const mineNow = ros.get(me).map((p) => [U.proj[0][ix.get(p)], p, lg.pos(p)]), startersOf = (cands) => bestLineup(lg.slots, cands).map(([, p]) => p).filter(Boolean), start0 = startersOf(mineNow);
+  const cover = new Set(base.pending_pool ? [] : start0.filter((p) => U.p_out[ix.get(p)] > 0 && !U.locked.has(p)).flatMap((p) => startersOf(mineNow.filter((c) => c[1] !== p))).filter((p) => !start0.includes(p)));
+  const spare = active.filter((i) => !cover.has(pids[i])), out0 = openSpots ? null : pids[dropOrder(env0, spare.length ? spare : active, 1)[0]];
+  // once a player's game has started nobody can add him until waivers run
+  const tryFa = [...new Set([...ranked.filter(([f]) => !U.locked.has(f)).slice(0, FA_TRY), ...coverNow.filter(([, d]) => d > 0).slice(0, FA_NOW)].map(([f]) => f))];
+  const C_p = scoreClaims(pool, rule, ros.get(me), next, tryFa.map((add) => ({ add, drop: out0 })), ix, size("claims"), 13, prog(cC)).then((d) => { tick("claims and free agents"); return d; });
+  const [D2, [P_fit, P_pol], C, W8] = await Promise.all([D2_p, P_p, C_p, W8_p, weekSet]);
+  next.forEach(({ sc, claims }, q) => {
+    const { gain, se, spend, get } = C.auctions[q], drops = dropOrder(env0, active, Math.max(0, claims.size - openSpots), pending ? 0 : Math.min(1, W - 1)).map((i) => pids[i]);
+    sc.claims = { gain, se, spend, drops: drops.map((p) => ({ pid: p, player: lg.label(p) })), bids: [...claims].map(([p, bid]) => ({ pid: p, player: lg.label(p), bid, p_get: get.get(p) })) };
+  });
+  const moves = C.moves.map((m) => ({ ...m, player: lg.label(m.add), drop_player: m.drop ? lg.label(m.drop) : null, inj: lg.info[m.add].inj,
+    proj_now: pyRound(lg.projPts(m.add, lg.week), 1), ros_avg: pyRound(rosSum(m.add, weeks) / W, 1) }));
 
-  // 5. forced-bid grids: P(win | my bid) for the players that matter in the next auction
-  stage("Bid grids");
-  const jobs = [];
-  for (const sc of scen.slice(0, pending ? 1 : 4))
-    for (const r of sc.players.filter((r) => r.gain_me >= MIN_GAIN).slice(0, pending ? 6 : 3))
-      for (const b of grid)
-        if (b <= B) jobs.push({ ...pol, budget: B, force: { [r.pid]: b }, _pid: r.pid, _bid: b, _k: sc.rid, ...(pending ? {} : { chopped0: sc.rid }) });
-  const stressJobs = jobs.length ? jobs.filter((j) => j._pid === jobs[0]._pid && j._k === jobs[0]._k).map((j) => ({ ...j, rival_boost: STRESS })) : [];
-  const D3_p = (jobs.length ? runDynamic(pool, [...jobs, ...stressJobs], GRID_PATHS / k, 13, prog(cD3)) : Promise.resolve([]))
-    .then((d) => { tick(`dynamic: forced-bid grid (${jobs.length + stressJobs.length} settings)`); return d; });
-  await weekSet;
-  const W8_p = runWeek(pool, "week", lineups.length, 480_000 / k, 2, prog(0.3)).then((d) => { tick(`lineup sim (${lineups.length} lineups)`); return d; });
-  const [D2, [P_fit, P_pol], D3, W8] = await Promise.all([D2_p, P_p, D3_p, W8_p]);
-
-  const projOpt = key(bestLineup(lg.slots, ros.get(me).map((p) => [U.proj[0][U.ix.get(p)], p, U.pos[U.ix.get(p)]])).map(([, p]) => p).filter(Boolean));
+  const projOpt = key(start0);
   const lineupRows = lineups.map((lu, li) => ({
     players: [...lu].sort((a, b) => POS.indexOf(lg.pos(a)) - POS.indexOf(lg.pos(b)) || lg.projPts(b, lg.week) - lg.projPts(a, lg.week)),
-    p_chop: W8.p_chop[li], mean: W8.mean[li], sd: W8.sd[li], is_current: current !== null && key(lu) === key(current),
+    p_chop: W8.p_chop[li], se: W8.se[li], mean: W8.mean[li], sd: W8.sd[li], is_current: current !== null && key(lu) === key(current),
     is_proj_opt: key(lu) === projOpt, uses_fa: lu.filter((p) => bestFa.includes(p)),
   })).sort((a, b) => a.p_chop - b.p_chop);
   const power = teams.map((t, j) => {
@@ -473,20 +403,12 @@ export async function runAll(lg, pool, { k = 1, onStage = () => {}, onProgress =
     let wi = 0;
     lineupPts.forEach((v, i) => { if (v < lineupPts[wi]) wi = i; });
     return { owner: lg.owner(t), me: t === me, faab: lg.faab(t), p_win: P_fit.win_by[j], p_win_policy: P_pol.win_by[j], e_weeks: P_fit.weeks_by[j],
-      p_win_frozen: s.p_win, p_chop_now: s.p_chop_now, ros_proj: pyRound(lineupPts.reduce((a, b) => a + b, 0) / lineupPts.length, 1),
-      worst_week: weeks[wi], worst_proj: pyRound(Math.min(...lineupPts), 1), survival: s.survival, season_pts: s.season_pts };
+      p_chop_now: s.p_chop_now, ros_proj: pyRound(lineupPts.reduce((a, b) => a + b, 0) / lineupPts.length, 1),
+      worst_week: weeks[wi], worst_proj: pyRound(Math.min(...lineupPts), 1), season_pts: s.season_pts };
   }).sort((a, b) => b.p_win - a.p_win);
   const pace = { history: faabHistory(lg), start_total: lg.league.total_rosters * lg.budget, n_auctions: lg.league.total_rosters - 2,
     left_now: teams.reduce((s, t) => s + lg.faab(t), 0), trade_net_me: tradeFaab(lg, me),
     forecast: Object.fromEntries(["league_spend", "burned", "top_price"].map((x) => [x, P_fit[x]])) };
-  for (const sc of scen)
-    for (const r of sc.players)
-      for (const [tag, boosted] of [["", false], ["stress_", true]]) {
-        const pts = D3.filter((d) => d._k === sc.rid && d._pid === r.pid && ("rival_boost" in d) === boosted)
-          .map((d) => [d._bid, d.p_win, d.se]).sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
-        if (pts.length) r[`${tag}bid`] = summarizeGrid(pts);
-      }
-
   let live = null;
   if (lg.live) { // the week is under way: where each team stands so far
     const G = Object.values(lg.live.games);
@@ -499,6 +421,7 @@ export async function runAll(lg, pool, { k = 1, onStage = () => {}, onProgress =
       in_progress: G.filter((g) => g.state === "in").map((g) => `${g.away} @ ${g.home} ${g.clock || ""}`.trim()),
       teams: rows.sort((a, b) => b.pts - a.pts), locked: [...U.locked].filter((p) => ros.get(me).includes(p)).sort() };
   }
+  const shown = [...lineupRows.slice(0, 10), ...lineupRows.slice(10).filter((r) => r.is_current || r.is_proj_opt)];
   const labels = {};
   for (const p of new Set([...poolMe, ...lineups.flat()])) labels[p] = lg.label(p);
   timings.total = pyRound((Date.now() - t0) / 1000, 1);
@@ -507,17 +430,16 @@ export async function runAll(lg, pool, { k = 1, onStage = () => {}, onProgress =
     season: lg.season, week: lg.week, final_week: lg.final_week, me: lg.owner(me), faab_me: B, open_spots: openSpots, weeks,
     threads: pool.size, pending: pending ? { owner: lg.owner(pending.rid), n: pendPool.length, ...(pending.assumed ? { assumed: true, p_chop: pending.p_chop } : {}) } : null,
     live, timings,
-    sims: { season: now.N, season_paths: S.N, season_worth: S.worth, lineups: W8.N, auction_static: S.N, dynamic_paths: D1.length ? D1[0].n : 0, grid_paths: D3.length ? D3[0].n : 0 },
-    standings: [...standings].sort((a, b) => b.p_win - a.p_win), power, faab_pace: pace,
+    sims: { week: now.N, week_se: now.se, lineups: W8.N, lineups_se: shown.length ? Math.max(...shown.map((x) => x.se)) : null, budgets: D2[0].n, power: P_fit.n, claims: C.paths },
+    standings: [...standings].sort((a, b) => a.p_chop_now - b.p_chop_now), power, faab_pace: pace,
     chop_line: quantilesFromHist(now.lineHist, [0.1, 0.25, 0.5, 0.75, 0.9]),
     my_score: quantilesFromHist(now.myHist, [0.1, 0.25, 0.5, 0.75, 0.9]),
-    roster: ros.get(me).map((p) => ({ pid: p, player: lg.label(p), pos: lg.pos(p), inj: lg.info[p].inj, day: days[p] ?? null,
+    roster: ros.get(me).map((p) => ({ pid: p, player: lg.label(p), pos: lg.pos(p), inj: (lg.info[p] || {}).inj ?? null, day: days[p] ?? null,
       ir: reserve.has(p), proj: weeks.map((w) => pyRound(lg.projPts(p, w), 1)) })),
     labels,
-    lineups: [...lineupRows.slice(0, 10), ...lineupRows.slice(10).filter((r) => r.is_current || r.is_proj_opt)],
-    n_lineups: lineupRows.length, free_agents: faRows, scenarios: scen,
-    dynamic: { sweep: D1, budgets: D2.filter((d) => !("rival_boost" in d)), budgets_stress: D2.filter((d) => "rival_boost" in d), best, used, stress: STRESS,
-      default: POLICY },
+    lineups: shown,
+    n_lineups: lineupRows.length, can_fill: canFill, moves, scenarios: scen,
+    budgets: D2,
     bid_model: { ...bm.summary(), managers: teams.map((t) => ({ owner: lg.owner(t), faab: lg.faab(t), bids_often: pyRound(bm.vm.get(t) || 0, 2),
       bids_hard: pyRound(bm.um.get(t) || 0, 2), n_bids: bm.n_bids[t] || 0, n_chances: bm.n_offered[t] || 0 })) },
     price_backtest: priceBacktest(lg, bm), model_report: modelReport, backtest: null,

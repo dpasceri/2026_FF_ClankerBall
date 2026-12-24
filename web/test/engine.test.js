@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { BidModel, gain } from "../src/auction.js";
+import { BidModel, bidCaps, gain, poolRanks, PRIOR } from "../src/auction.js";
 import { bestLineup, League } from "../src/league.js";
 import { fit } from "../src/model.js";
 import { InlinePool } from "../src/pool.js";
@@ -44,11 +44,11 @@ test("a synthetic league runs end to end and the sheet renders", async () => {
   assert.ok(lg.pending && lg.pending.rid === 2);
   const r = await runAll(lg, new InlinePool(), { k: 160 });
   const sum = (xs) => xs.reduce((a, b) => a + b, 0);
-  assert.ok(Math.abs(sum(r.standings.map((s) => s.p_win)) - 1) < 1e-9, "someone wins every sim");
+  assert.ok(Math.abs(sum(r.power.map((s) => s.p_win)) - 1) < 1e-9 && Math.abs(sum(r.power.map((s) => s.p_win_policy)) - 1) < 1e-9, "someone wins every season");
   assert.ok(Math.abs(sum(r.standings.map((s) => s.p_chop_now)) - 1) < 1e-9, "someone is chopped this week");
   assert.ok(r.bid_model.prior, "6 bids is too few to fit, so the prior is used");
-  assert.ok(r.lineups.length > 0 && r.free_agents.length > 0 && r.scenarios.length === 1);
-  for (const d of r.dynamic.budgets) assert.ok(d.p_win >= 0 && d.p_win <= 1);
+  assert.ok(r.lineups.length > 0 && r.moves.length > 0 && r.scenarios.length === 1 && r.scenarios[0].claims);
+  for (const d of r.budgets) assert.ok(d.p_win >= 0 && d.p_win <= 1);
   const html = render(r);
   assert.match(html, /manager5 chop sheet/i);
   assert.doesNotMatch(html, /undefined|NaN%|\[object Object\]/);
@@ -87,6 +87,10 @@ test("peekCandidate offers the peek only for a rival at 95% or more, mid-week, w
   assert.equal(peekCandidate(new League(syntheticRaw(), 5), r(0.99)), null, "not with an auction pending");
   const done = syntheticRaw({ waived: true });
   for (const g of done.schedule) if (g.week === 3) g.status = "complete";
+  assert.equal(new League(done, 5).week, 3, "the games are over but nobody has been chopped yet: still this week");
+  assert.ok(peekCandidate(new League(done, 5), r(0.99)));
+  done.tx[3].push({ type: "chopped", status: "complete", status_updated: 3000, roster_ids: [3], drops: {}, adds: null });
+  assert.equal(new League(done, 5).week, 4);
   assert.equal(peekCandidate(new League(done, 5), r(0.99)), null, "not once the sheet is on next week");
   const last = syntheticRaw({ waived: true });
   last.meta.final_week = 3;
@@ -107,19 +111,54 @@ test("a peek runs end to end: next week's sheet, with the assumed team's roster 
   const sc = r.scenarios[0];
   assert.ok(sc.rid === 3 && sc.known === false && sc.assumed === true && sc.p_chop === 0.97);
   assert.ok(sc.players.length > 0 && sc.players.every((p) => lg.players(3).includes(p.pid)));
-  assert.ok(!r.free_agents.some((f) => lg.players(3).includes(f.pid)), "his players are in the auction, not free agents");
+  assert.ok(!r.moves.some((m) => lg.players(3).includes(m.add)), "his players are in the auction, not free agents");
   const html = render(r);
   assert.match(html, /week 4 of 7 · peek: assumes manager3 is chopped in week 3/);
   assert.match(html, /Auction: if manager3 is chopped <small>97\.0% likely in week 3, assumed chopped/);
   assert.doesNotMatch(html, /was chopped|on waivers now|undefined|NaN%|\[object Object\]/);
 });
 
-test("the bid prior covers leagues with under 20 bids and scales with the budget", () => {
-  const lg = new League(syntheticRaw({ bids: 13 }), 5);
-  assert.equal(new BidModel(lg).prior, true); // 13 < 20
-  // the prior scales with the league's budget: a $1000 league bids 10x a $100 one
-  const a = new BidModel(new League(syntheticRaw({ budget: 100 }), 5)), b = new BidModel(new League(syntheticRaw({ budget: 1000 }), 5));
-  assert.ok(Math.abs(b.median_bid(3, 8, 1000, 3) / a.median_bid(3, 8, 100, 3) - 10) < 1e-9);
+test("the bid model starts from the prior, learns from the league's bids and scales with its FAAB", () => {
+  const model = (opts, scale = 1) => {
+    const raw = syntheticRaw({ ...opts, budget: 200 * scale });
+    for (const t of raw.tx[1]) if (t.type === "waiver") t.settings.waiver_bid *= scale;
+    return new BidModel(new League(raw, 5));
+  };
+  const none = model({ bids: 0 });
+  assert.equal(none.rows.length, 0);
+  PRIOR.a.forEach((a, i) => assert.ok(Math.abs(none.a[i] - a) < 1e-9, "no bids: the prior's odds"));
+  PRIOR.beta.forEach((b, i) => assert.ok(Math.abs(none.beta[i] - b) < 1e-9, "and sizes"));
+  assert.ok(none.prior && Math.abs(none.sigma - PRIOR.sigma) < 1e-12);
+  const bm = model({ bids: 13 });
+  assert.equal(bm.rows.length, 7 * 13); // the week-1 roster's 13 players, 7 teams left (the week-2 one is still on waivers)
+  assert.equal(bm.rows.filter((r) => r.bid > 0).length, 13, "bids on players the winners hold now count");
+  assert.ok(bm.rows.every((r) => r.cap === 200 && r.rank >= 1 && r.rank <= 13));
+  assert.equal(bm.prior, true); // 13 < 20: the sheet says so
+  assert.ok(bm.beta.some((b, i) => Math.abs(b - PRIOR.beta[i]) > 0.01), "13 bids already move it");
+  assert.ok(bm.v[3] > 0 && bm.v[2] < 0 && bm.u[3] !== 0, "and tell managers apart");
+  // a league with 5x the FAAB and 5x the bids has the same odds and 5x the prices
+  const big = model({ bids: 13 }, 5);
+  for (const g of [0, 3, 8]) {
+    assert.ok(Math.abs(big.p_bid(3, g, 2) - bm.p_bid(3, g, 2)) < 1e-9);
+    assert.ok(Math.abs(big.median_bid(3, g, 700, 2) / bm.median_bid(3, g, 140, 2) - 5) < 1e-6);
+  }
+});
+
+test("nobody bids more than it takes to beat the richest other team; ties share a rank", () => {
+  assert.deepEqual([...bidCaps(new Map([[1, 200], [2, 60], [3, 99], [4, 0]]))], [[1, 100], [2, 60], [3, 99], [4, 0]]);
+  assert.deepEqual([...bidCaps(new Map([[1, 80], [2, 80]]))], [[1, 80], [2, 80]]);
+  assert.deepEqual([...bidCaps(new Map([[1, 14], [2, 0]]))], [[1, 1], [2, 0]]); // $1 is enough against teams with nothing
+  assert.deepEqual([...bidCaps(new Map([[1, 14]]))], [[1, 1]]);
+  assert.deepEqual([...poolRanks([0, 7, 0, 9, 0])], [4, 2, 4, 1, 4]);
+});
+
+test("claims stop at the richest rival's FAAB plus $1", async () => {
+  const raw = syntheticRaw({ budget: 200, waived: true });
+  for (const r of raw.rosters) if (r.roster_id !== 5) r.settings.waiver_budget_used = r.roster_id === 7 ? 180 : 190; // 7 has $20, the others $10
+  const r = await runAll(new League(raw, 5), new InlinePool(), { k: 160 });
+  const top = r.scenarios.filter((sc) => sc.claims).map((sc) => [sc.rid === 7 ? 11 : 21, Math.max(0, ...sc.claims.bids.map((b) => b.bid))]);
+  assert.ok(top.length >= 3 && top.every(([cap, bid]) => bid <= cap), `caps and highest bids: ${top.join(" | ")}`);
+  assert.ok(top.some(([cap, bid]) => bid === cap), "with $200 against $20, the best players are worth the sure bid");
 });
 
 // ---- against the Python version on the real league snapshot (local only)
@@ -135,7 +174,7 @@ teams = lg.alive()
 out = {
   "me": lg.me, "week": lg.week, "alive": teams, "n_calib": len(rows),
   "lineups": {str(t): [p for _, p in best_lineup(lg.slots, [(lg.proj_pts(p, lg.week), p, lg.pos(p)) for p in lg.players(t)])] for t in teams},
-  "beta": bm.beta.tolist(), "sigma": bm.sigma, "a": bm.a.tolist(), "u": {str(k): v for k, v in bm.u.items()},
+  "beta": bm.beta.tolist(), "sigma": bm.sigma, "a": bm.a.tolist(), "u": {str(k): v for k, v in bm.u.items()}, "v": {str(k): v for k, v in bm.v.items()},
   "gains": [round(auction.gain(lg, lg.players(t), p, lg.week, lg.week + 3), 9) for t in teams for p in lg.players(teams[0])[:3]],
   "faab": {str(t): lg.faab(t) for t in teams},
 }
@@ -157,7 +196,8 @@ test("matches Python on the local league snapshot", { skip: !HAVE_DATA && "no gu
   const bm = new BidModel(lg);
   bm.beta.forEach((b, i) => assert.ok(Math.abs(b - py.beta[i]) < 1e-9, "bid size coefficients"));
   assert.ok(Math.abs(bm.sigma - py.sigma) < 1e-9);
-  bm.a.forEach((a, i) => assert.ok(Math.abs(a - py.a[i]) < 5e-3, "bid participation coefficients (optimizer tolerance)"));
+  bm.a.forEach((a, i) => assert.ok(Math.abs(a - py.a[i]) < 1e-9, "bid participation coefficients"));
+  for (const [rid, v] of Object.entries(py.v)) assert.ok(Math.abs(bm.vm.get(+rid) - v) < 1e-9);
   for (const [rid, u] of Object.entries(py.u)) assert.ok(Math.abs(bm.um.get(+rid) - u) < 1e-9);
   const gains = py.alive.flatMap((t) => lg.players(py.alive[0]).slice(0, 3).map((p) => pyRound(gain(lg, lg.players(t), p, lg.week, lg.week + 3), 9)));
   assert.deepEqual(gains, py.gains);

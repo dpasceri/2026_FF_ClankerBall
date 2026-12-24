@@ -45,6 +45,7 @@ export function fit(lg, seed = 7) {
     for (const i of m) buckets[Math.min(nb - 1, Math.max(0, searchsorted(edges, rows[i][1], "right") - 1))].push(i);
     const centers = [], tables = [], rep = [];
     for (const idx of buckets) {
+      if (!idx.length) continue; // so many equal projections that two edges are the same number
       const r = sortNum(idx.map((i) => rows[i][2] / rows[i][1]));
       centers.push(median(idx.map((i) => rows[i][1])));
       tables.push(Float64Array.from(LEVELS, (q) => quantileSorted(r, q)));

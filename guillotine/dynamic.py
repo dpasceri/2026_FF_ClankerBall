@@ -2,7 +2,8 @@
 
 Each path plays the rest of the season week by week: lineups from projections (known
 injuries benched), lowest alive score chopped, then the chopped roster goes to a sealed-bid
-FAAB auction. Rivals bid from the fitted BidModel given their own lineup gain and budget; I bid
+FAAB auction. Rivals bid from the fitted BidModel given their own lineup gain, how the player ranks in
+the chopped roster and everyone's budget; I bid
 m x the league's typical bid for my gain (m_early before switch_week, m_late after). Highest
 bid wins and pays its bid, claims are processed from the highest bid down, budgets and the
 roster cap are enforced (the weakest rest-of-season player is dropped).
@@ -17,6 +18,7 @@ import math
 import random
 
 from common import *  # noqa: F401,F403
+from auction import bid_caps, pool_ranks
 from common import POS, THREADS, best_lineup, eligible, np
 from sim import _G, _pool_map, team_scores
 
@@ -33,29 +35,33 @@ def _minelig(slots, roster, projw, pos_of, ix):
     return out
 
 
-def _auction(ctx, pool, alive, rosters, budget, my_bid, fut, leg, pr, boost, fitted_me=False):
-    """Run one waiver run in place. my_bid(p, g) -> my bid (ignored with fitted_me: I bid like my own history).
+def _auction(ctx, pool, alive, rosters, budget, my_bid, fut, pr, boost, fitted_me=False):
+    """Run one waiver run in place. my_bid(p, g, cap, rank) -> my bid (ignored with fitted_me: I bid like my own history).
 
     Returns (my spend, my studs, league spend, top price).
     """
     me, proj, slots, pos_of, ix, bm = ctx["me"], ctx["proj"], ctx["slots"], ctx["pos_of"], ctx["ix"], ctx["bm"]
     ros_next = ctx["ros_val"][fut[0]]
+    caps, gains = bid_caps({t: budget[t] for t in alive}), {}
+    for t in alive:
+        if budget[t] > 0:
+            el = [_minelig(slots, rosters[t], proj[w2], pos_of, ix) for w2 in fut]
+            gains[t] = [sum(max(0.0, proj[w2][ix[p]] - e[pos_of[p]]) for w2, e in zip(fut, el)) / len(fut) for p in pool]
+    ranks = pool_ranks([sum(g) for g in zip(*gains.values())])
     claims = []
     for t in alive:
-        el = [_minelig(slots, rosters[t], proj[w2], pos_of, ix) for w2 in fut] if budget[t] > 0 else None
-        for p in pool:
+        for j, p in enumerate(pool):
             u_part, z, u_tie = pr.random(), pr.gauss(0, 1), pr.random()  # always drawn: keeps paths aligned
-            if el is None:
+            if t not in gains:
                 continue
-            P = pos_of[p]
-            g = sum(max(0.0, proj[w2][ix[p]] - e[P]) for w2, e in zip(fut, el)) / len(fut)
+            g = gains[t][j]
             if t == me and not fitted_me:
-                b = my_bid(p, g)
+                b = my_bid(p, g, caps[t], ranks[j])
             else:
-                q = bm.p_bid(t, g, budget[t])
+                q = bm.p_bid(t, g, ranks[j])
                 if boost[0]:
                     q = 1 / (1 + math.exp(-(math.log(q / (1 - q)) + boost[0])))
-                b = round(math.exp(bm.mu(t, g, budget[t], leg) + boost[1] + bm.sigma * z)) if u_part < q else 0
+                b = min(round(math.exp(bm.mu(t, g, caps[t], ranks[j]) + boost[1] + bm.sigma * z)), caps[t]) if u_part < q else 0
             b = min(b, budget[t])
             if b >= 1:
                 claims.append((b, u_tie, t, p, g))
@@ -112,16 +118,16 @@ def _paths_chunk(job):
             budget[me] = st["budget"]
             alive = list(base["teams"])
 
-            def policy(p, g, wk):
+            def policy(p, g, cap, rank, wk):
                 if g < MIN_GAIN:
                     return 0
                 m = st["m_early"] if wk < st["switch_week"] else st["m_late"]
-                return round(m * math.exp(bm.mu(me, g, budget[me], wk) - bm.u.get(me, 0.0)))
+                return min(round(m * math.exp(bm.mu(me, g, cap, rank) - bm.u.get(me, 0.0))), cap)  # over cap can't win more
 
             if base.get("pending_pool"):
                 wk = U.weeks[0] - 1
                 s_, k_, tl, tp = _auction(ctx, base["pending_pool"], alive, rosters, budget,
-                                          lambda p, g: force[p] if p in force else policy(p, g, wk), [0, 1, 2, 3][:W], wk, pr, boost, fitted)
+                                          lambda p, g, cap, rank: force[p] if p in force else policy(p, g, cap, rank, wk), [0, 1, 2, 3][:W], pr, boost, fitted)
                 tot["spent"] += s_
                 tot["studs"] += k_
                 tot["league_spend"][0] += tl
@@ -131,7 +137,7 @@ def _paths_chunk(job):
                 wk = U.weeks[wi]
                 if wi == 0 and st.get("chopped0") is not None:
                     low_t = st["chopped0"]       # condition on this team going out this week
-                    my_bid = lambda p, g: force[p] if p in force else policy(p, g, wk)  # noqa: E731
+                    my_bid = lambda p, g, cap, rank: force[p] if p in force else policy(p, g, cap, rank, wk)  # noqa: E731
                 else:
                     sc, av = draws[wi][0][c], draws[wi][1][c]
                     pw = proj[wi]
@@ -144,7 +150,7 @@ def _paths_chunk(job):
                             tot_t = sum(sc[ix[p]] for _, p in lu if p)
                         if tot_t < low:
                             low, low_t = tot_t, t
-                    my_bid = lambda p, g: policy(p, g, wk)  # noqa: E731
+                    my_bid = lambda p, g, cap, rank: policy(p, g, cap, rank, wk)  # noqa: E731
                 alive.remove(low_t)
                 tot["weeks_by"][tix[low_t]] += wi
                 tot["burned"][wi + 1] += budget[low_t]
@@ -156,7 +162,7 @@ def _paths_chunk(job):
                     break
                 pool = [p for p in rosters[low_t] if ctx["ros_val"][wi + 1][ix[p]] > 0]
                 fut = list(range(wi + 1, min(wi + 1 + HORIZON, W)))
-                s_, k_, tl, tp = _auction(ctx, pool, alive, rosters, budget, my_bid, fut, wk, pr, boost, fitted)
+                s_, k_, tl, tp = _auction(ctx, pool, alive, rosters, budget, my_bid, fut, pr, boost, fitted)
                 tot["spent"] += s_
                 tot["studs"] += k_
                 tot["league_spend"][wi + 1] += tl

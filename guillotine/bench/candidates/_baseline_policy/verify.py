@@ -35,7 +35,7 @@ def main():
     # 1. bid model refit: the copied fitting code reproduces the core fit on the same rows exactly;
     # the track's point model (canonical row order) differs from this process's core fit only by
     # the hash-order drift
-    from auction import BidModel
+    from bench.harness.auction_oct import BidModel
     core = BidModel(E["lg"])
 
     def dev(x, y):
@@ -49,7 +49,7 @@ def main():
           f"(a {np.round(bm.a, 2)} -> {np.round(bb.a, 2)}, sigma {bm.sigma:.3f} -> {bb.sigma:.3f})")
 
     # 2 + 3. chunks vs dynamic.py
-    import dynamic
+    from bench.harness import dynamic_oct as dynamic
     from sim import _G as SG
     SG.update(U=U, bm=bm, base=base)
     sets = [{"m_early": 0.75, "m_late": 0.75, "switch_week": 12, "budget": B},
@@ -76,7 +76,7 @@ def main():
               f"(wins {[r['wins'] for r in ref]}, spent {[round(r['spent']) for r in ref]})")
 
     # 4. analytic p_win vs Monte Carlo of the rival top bid
-    from auction import p_win_curve, top_rival_bids
+    from bench.harness.auction_oct import p_win_curve, top_rival_bids
 
     class Probe(Multiplier):
         seen = []

@@ -58,13 +58,14 @@ async function load(raw) {
   say(`${league.name} loaded.`);
 }
 
-// One worker per core the browser reports, less one for the page. Safari reports 4 cores for anything with fewer than
+// One worker per core the browser reports, less one for the page, up to 10: a run is short enough now that starting more
+// costs as much as they save (4.4 s on 8, 12 or 16 cores of a desktop, 6 s on 31). Safari reports 4 cores for anything with fewer than
 // 8 (an anti-tracking cap), so a 6-core iPhone gets 3 workers. ?cores=N sets the number of workers outright, to time
 // one count against another; the sheet's numbers are the same on any number of workers.
 function workerCount() {
   const asked = Number(new URLSearchParams(location.search).get("cores"));
   if (Number.isInteger(asked) && asked >= 1) return Math.min(16, asked);
-  return Math.max(1, Math.min(16, (navigator.hardwareConcurrency || 4) - 1));
+  return Math.max(1, Math.min(10, (navigator.hardwareConcurrency || 4) - 1));
 }
 
 function makePool() {
@@ -83,10 +84,9 @@ function progress(label, frac) {
 }
 
 /* sheet-doc:begin */
-// The sheet is one self-contained file: render()'s markup (byte-identical to report.py's), sheet.css, and two additions
-// made here so report.js stays untouched: the key figures under the header, and a script that moves the calls to the
+// The sheet is one self-contained file: render()'s markup, sheet.css, and two additions made here: the key figures under the header, and a script that moves the calls to the
 // top, builds the section rail with the sections grouped into parts (a bar with a menu on narrow screens), links each call
-// to the section behind it and steps through sections with j / k. report.py's markup asks for web fonts the web sheet
+// to the section behind it and steps through sections with j / k. The markup asks for web fonts the web sheet
 // doesn't use; they're dropped so the sheet makes no requests.
 function keyFigures(r) {
   const mine = r.standings.find((s) => s.me);
@@ -127,11 +127,9 @@ function sheetScript() {
     [/^Your roster/, "roster", "Roster", "This week"],
     [/^Auction: (?:if )?(.+) (?:is|was) chopped$/, "auction", null, "Auctions"],
     [/FAAB dollar/, "faab-value", "FAAB value", "Money"],
-    [/^How hard to bid/, "bid-styles", "Bid styles", "Money"],
     [/FAAB pace/, "faab-pace", "FAAB pace", "Money"],
     [/^Rival bidders/, "rivals", "Rival bidders", "Money"],
     [/^The math: (.+)$/, "math", null, "Back of the sheet"],
-    [/^Re-run/, "re-run", "Re-run", "Back of the sheet"],
   ];
   const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   const el = (tag, cls, text) => {
@@ -153,7 +151,7 @@ function sheetScript() {
       if (key === "auction") {
         owner = label = m[1];
         id = "auction-" + slug(m[1]);
-        extra = /on waivers/.test(deck) ? "now" : (deck.match(/^[\d.]+%/) || [""])[0];
+        extra = /was chopped$/.test(title) ? "now" : (deck.match(/^[\d.]+%/) || [""])[0];
       } else if (key === "math") {
         label = "Math: " + m[1];
         id = "math-" + slug(m[1]);
@@ -222,8 +220,8 @@ function sheetScript() {
   }
 
   // each call links to the section behind it
-  const CALLS = { "Best shape": "power", "This week": "chop-line", Lineup: "lineup", "Free pickup": "free-agents",
-    Money: "bid-styles", "League pace": "faab-pace" };
+  const CALLS = { "Best shape": "power", "This week": "chop-line", Lineup: "lineup", "Free agents": "free-agents",
+    "League pace": "faab-pace" };
   for (const k of d.querySelectorAll(".calls .k")) {
     const name = k.textContent, txt = k.nextElementSibling?.textContent ?? "";
     const it = name === "Auction"

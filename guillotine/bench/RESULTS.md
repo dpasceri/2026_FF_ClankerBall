@@ -41,3 +41,43 @@ Ranked by value for effort:
   - The bench's availability baseline is frozen at the old constants, so its leaderboard still reproduces.
   - The policy and mc tracks import the live `sim.py`, so re-running them now measures the new pipeline.
 - **Not applied.** Item 2 (shade / fvi_cut re-planned every week).
+
+# Math overhaul (2026-12-24, on the finished season)
+
+The season gave real out-of-sample data: weeks 9-15 of 2026, which no model here had seen, and the league's 2025 season
+(also a 17-team, $200 guillotine league), 30 post-chop auctions and 408 bids on chopped players in all. Changes were made
+to the web app; the Python version got the bid model, the injury tags, the bid history fix and the sheet fixes only.
+Intervals are 95%, clustered by auction, NFL week or player. In-sim gains are in points of P(win), on fresh seeds.
+
+| Part | Finding | Evidence | Verdict |
+|---|---|---|---|
+| Weekly chop odds | Calibrated; copula, bucket and recency changes gain nothing | 6,960 virtual leagues on real scores: log loss 0.296 ± 0.016 under uniform, best rescaling exponent 0.977 ± 0.031 | keep |
+| Lineup search | Beats sorting by projection by 0.03 points of chop odds a week | 150 real team-weeks, realised chops identical | keep, now nearly free |
+| Healthy players weeks ahead | Calibrated; drift 0.10 and no shrinkage hold | Oct 1 and Nov 4 projection snapshots against results | keep |
+| Injury tags weeks ahead | Ruled-out players came back at full strength; now they start an absence, and are still out with probability 0.63 in their first projected week | players on IR on Nov 4 played 54% of the next 3 weeks, sims had about 91%; wins held out both ways between snapshots | changed |
+| $0 pickups | The sims made unclaimed players vanish | 46 of 209 players from chopped rosters were taken for $0, 93 by nobody. Chop-week log loss 2.299 to 2.207, better by 0.092 [0.005, 0.197] | changed |
+| Rival bids | Cap at the richest other team's FAAB + $1, rank within the roster, two-season prior; no week trend | Top bid log score, choosing on one season and scoring on the other: -0.20 [-0.30, -0.11] and -0.16 [-0.32, -0.03]; with only news known at the time -0.12 [-0.19, -0.06] | changed |
+| My bids | A planned rule instead of a multiple of a typical bid | In-sim +2.9 to +6.7 over 0.75x for 7 teams. On real bids: see below | changed, edge unproven |
+| Free agents | Frozen-roster values ranked them backwards (rank correlation -0.41, -0.49, -0.01 with auctions played out) | 29 free agents x 3 teams | now "add X, drop Y" with auctions |
+
+**The bidding rule on real bids** (rivals' real bids held fixed, last projections known at the time): over season replays from
+auction 1 it scored 2.8 [0.6, 5.0] real points a week more than bidding 1.5x typical, and -0.5 [-3.8, 2.8] against 0.75x.
+Per auction it gained 23.6 [8.6, 39.8] rest-of-season points over 0.75x while spending $24 more. So: better than bidding
+high, not shown to be better than 0.75x. It spends early: $187 of $200 in the first four auctions of 2025, when later
+stars sold for $0-7. Backtests on week-of projections flatter it badly (+6.4 instead of -0.5), because they contain later news.
+
+**Known to be weak**
+- How rivals bid late in a season, and how much each team spends by the end. The likeliest place to improve the rule.
+- Chances to get a player: bids given 50-75% won 44%, long shots under 25% won 35%.
+- When a starter is out, his teammates pick up about half his points (.47 ± .06, .54 ± .07). The sims lose them, so real
+  backups are worth more than the sheet says.
+- Midweek injury news: 10 of 22 Questionable players projected 5+ on Nov 4 sat (model: 25%). One snapshot. Run the sheet
+  again close to kickoff, and save projections every week so this can be fitted.
+- One league, two seasons. Nothing here is tested on other leagues.
+
+**Speed.** Full-precision run of the Nov 4 league, same machine, back to back: 12.1 s to 4.3 s (16 and 10 workers), 39 s to 7.7 s
+on 3 workers. This week's odds and all 2,320 lineups are computed (`week.js`), checked against 27 million independent sims
+(largest gap 0.02 points). The auction engine gives 11 to 31 times the precision per CPU second of a plain one; over six
+team and league cases the two agree on about 900 numbers (z-score rms 0.76 to 1.24; the 1.24 was 0.91 on a larger rerun).
+
+The bench's own bid model and season sim are frozen copies from October (`harness/auction_oct.py`, `dynamic_oct.py`).

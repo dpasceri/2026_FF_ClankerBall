@@ -44,9 +44,11 @@ export class League {
       for (const [pid, x] of Object.entries(this.proj[w])) this.info[pid] = { name: x.name, pos: x.pos, team: x.team, inj: x.inj };
     this._pp = new Map();
     this.me = typeof me === "number" ? me : this.ridOf(me);
-    // the week to simulate from: the current leg, or the next one once all its games are final
+    // the week to simulate from: the current leg, or the next one once all its games are final and its chop is in. That
+    // takes Sleeper up to a night, and until then next week would be simmed with a team too many (nobody could win)
     const sched = raw.schedule.filter((g) => g.week === this.leg);
-    const done = sched.length > 0 && sched.every((g) => g.status === "complete");
+    const chopIn = this.leg < (this.league.settings.start_week || 1) || this.tx[this.leg].some((t) => t.type === "chopped");
+    const done = sched.length > 0 && sched.every((g) => g.status === "complete") && chopIn;
     this.week = done && this.leg < this.final_week ? this.leg + 1 : this.leg;
     this.pending = this._pendingAuction();
     this.assumed = null;

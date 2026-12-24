@@ -1,19 +1,58 @@
-// Port of guillotine/auction.py: the rival FAAB bid model, fit from every bid this league has placed.
+// Port of guillotine/auction.py: the rival FAAB bid model, fit from every bid this league has placed on chopped players.
 //
-//   P(bid > 0)          = logistic(a0 + a1 * log(1 + gain) + a2 * log(budget) + v_j)
-//   log(bid) | bid > 0  = b0 + b1 * gain + b2 * log(budget) + b3 * leg + u_j + e,  e ~ N(0, s^2)
-// v_j and u_j are manager effects shrunk toward 0 (v_j by a N(0, 1) prior, u_j by empirical Bayes).
-// A league with fewer than MIN_BIDS bids gets PRIOR instead, with budgets in units of its starting FAAB.
+//   gain_ji             = lineup points a week j gains by adding player i, over the next 4 weeks
+//   rank_i              = where i stands in the chopped roster by gain, averaged over the managers with FAAB left
+//   cap_j               = the most j would ever bid: j's budget, or $1 more than the richest other team has left
+//   P(bid > 0)          = logistic(a0 + a1 * log(1 + gain) + a2 * log(rank) + v_j)
+//   log(bid) | bid > 0  = b0 + b1 * gain + b2 * log(cap_j) + b3 * log(rank) + u_j + e,  e ~ N(0, s^2),  cut off at cap_j
+// v_j and u_j are manager effects shrunk toward 0 by N(0, SD_OFTEN^2) and N(0, SD_HARD^2) priors; both sds are
+// maximum likelihood estimates over two seasons.
+// Why these terms: managers go after the best names on the roster first, so the same lineup gain draws fewer and lower
+// bids further down the list. Everyone's remaining FAAB is public, and none of the 427 bids in two seasons of a 17-team
+// $200 league went over cap_j, while the richest team often bid exactly that. There is no week trend: prices fall late
+// in a season because budgets do, which cap_j carries.
+// PRIOR is this model fit on those two seasons. It starts every league off, in units of its starting FAAB (a $1000
+// league bids 5x the dollars), and counts as PRIOR.bids bids next to the league's own.
 import { bestLineup, eligible, POS } from "./league.js";
-import { lstsq, mean, ndtr, pyRound, solveSPD, variance } from "./stats.js";
+import { ndtr, pyRound, solveSPD, variance } from "./stats.js";
 
 export const HORIZON = 4;
-export const MIN_BIDS = 20;
+export const MIN_BIDS = 20; // under this many bids the sheet says the numbers are mostly the prior's
+const SD_OFTEN = 1.0, SD_HARD = 0.37;
+// infoA, infoB: the information (X'WX, X'X) in `bids` of the prior's bids and the chances that came with them
 export const PRIOR = {
-  a: [-3.1959181701605246, 1.7018781859274152, -0.27955391252144474],
-  beta: [-0.09015987071757711, 0.1765344719074891, 0.2882372787789881, 0.0852055796510904],
-  sigma: 0.9287977672850494, budget: 200,
+  a: [-1.944, 0.853, -0.887], beta: [0.6127, 0.05411, 0.5028, -0.575], sigma: 0.9845, budget: 200, bids: 50,
+  infoA: [[33.04, 45.69, 41.26], [45.69, 83.16, 41.86], [41.26, 41.86, 73.22]],
+  infoB: [[50.0, 254.3, 226.1, 50.66], [254.3, 2044.0, 1183.0, 153.1],
+    [226.1, 1183.0, 1073.0, 228.7], [50.66, 153.1, 228.7, 81.12]],
 };
+
+// $0 pickups: P(a given team takes a given player nobody paid for before the next chop) = logistic(c0 + c1 * log(1 + gain)),
+// for gain > 0. Fit on two seasons of a 17-team league (2025 and 2026: 1,114 team-player pairs, 73 taken).
+export const PICKUP = [-3.266, 0.705];
+
+/** The most each team would bid, given every alive team's FAAB (a Map): its own, or $1 more than the richest other team has. */
+export function bidCaps(budgets) {
+  let top = 0, second = 0; // the two largest budgets
+  for (const b of budgets.values()) {
+    if (b > top) [top, second] = [b, top];
+    else if (b > second) second = b;
+  }
+  return new Map([...budgets].map(([r, b]) => [r, Math.min(b, (b === top ? second : top) + 1)]));
+}
+
+/** Ranks of v[0..n) from the highest value (1) down, into out; equal values share the average of their ranks. */
+export function poolRanks(v, n = v.length, out = new Float64Array(n)) {
+  for (let i = 0; i < n; i++) {
+    let above = 0, same = 0;
+    for (let j = 0; j < n; j++) {
+      if (v[j] > v[i]) above++;
+      else if (v[j] === v[i]) same++;
+    }
+    out[i] = above + (same + 1) / 2;
+  }
+  return out;
+}
 
 /** The fitted parameters and the draws that use them; plain data, so it can go to a worker. */
 export class Bids {
@@ -28,40 +67,39 @@ export class Bids {
     return { a, beta, sigma, v, u, ref, shift };
   }
 
-  /** The parts of p_bid and mu that don't depend on the gain, for one manager, budget and week. */
-  terms(rid, budget, leg) {
-    const lb = Math.log(Math.max(budget * this.ref, 1));
-    return { a0: this.a[0], a1: this.a[1], a2: this.a[2] * lb, v: this.vm.get(rid) || 0,
-      b0: this.beta[0] + this.shift, b1: this.beta[1], b2: this.beta[2] * lb, b3: this.beta[3] * leg, u: this.um.get(rid) || 0 };
+  /** The parts of p_bid and mu that don't depend on the player, for one manager and the most he would bid. */
+  terms(rid, cap) {
+    return { a0: this.a[0], a1: this.a[1], a2: this.a[2], v: this.vm.get(rid) || 0, b0: this.beta[0] + this.shift, b1: this.beta[1],
+      b2: this.beta[2] * Math.log(Math.max(cap * this.ref, 1)), b3: this.beta[3], u: this.um.get(rid) || 0 };
   }
 
   // Same sums in the same order whether called through p_bid/mu or with precomputed terms, so results are identical.
-  static q(c, g) {
-    return 1 / (1 + Math.exp(-(c.a0 + c.a1 * Math.log1p(g) + c.a2 + c.v)));
+  // lr is the log of the player's rank in the pool.
+  static q(c, g, lr) {
+    return 1 / (1 + Math.exp(-(c.a0 + c.a1 * Math.log1p(g) + c.a2 * lr + c.v)));
   }
 
-  static m(c, g) {
-    return c.b0 + c.b1 * g + c.b2 + c.b3 + c.u;
+  static m(c, g, lr) {
+    return c.b0 + c.b1 * g + c.b2 + c.b3 * lr + c.u;
   }
 
-  p_bid(rid, g, budget) {
-    return Bids.q(this.terms(rid, budget, 0), g);
+  p_bid(rid, g, rank) {
+    return Bids.q(this.terms(rid, 1), g, Math.log(rank));
   }
 
-  mu(rid, g, budget, leg) {
-    return Bids.m(this.terms(rid, budget, leg), g);
+  mu(rid, g, cap, rank) {
+    return Bids.m(this.terms(rid, cap), g, Math.log(rank));
   }
 
-  median_bid(rid, g, budget, leg) {
-    return Math.min(Math.exp(this.mu(rid, g, budget, leg)), budget);
+  median_bid(rid, g, cap, rank) {
+    return Math.min(Math.exp(this.mu(rid, g, cap, rank)), cap);
   }
 }
 
 export class BidModel extends Bids {
   constructor(lg) {
-    const rows = bidHistory(lg).filter((r) => r.budget > 0);
-    const nPos = rows.filter((r) => (r.bid || 0) > 0).length;
-    super(nPos < MIN_BIDS ? priorFit(lg, rows) : fitBids(rows));
+    const rows = bidHistory(lg);
+    super(fitBids(rows, PRIOR.budget / lg.budget));
     this.lg = lg;
     this.rows = rows;
   }
@@ -69,9 +107,9 @@ export class BidModel extends Bids {
   summary() {
     const r3 = (x) => pyRound(x, 3);
     return {
-      participation: Object.fromEntries(["a0", "a_log1p_gain", "a_log_budget"].map((k, i) => [k, r3(this.a[i])])),
-      size: { ...Object.fromEntries(["b0", "b_gain", "b_log_budget", "b_leg"].map((k, i) => [k, r3(this.beta[i])])),
-        sigma: r3(this.sigma), tau: r3(this.tau), r2: this.prior ? NaN : r3(this.r2) },
+      participation: Object.fromEntries(["a0", "a_log1p_gain", "a_log_rank"].map((k, i) => [k, r3(this.a[i])])),
+      size: { ...Object.fromEntries(["b0", "b_gain", "b_log_cap", "b_log_rank"].map((k, i) => [k, r3(this.beta[i])])),
+        sigma: r3(this.sigma), r2: this.prior ? NaN : r3(this.r2) },
       n_rows: this.rows.length, n_bids: this.rows.filter((r) => (r.bid || 0) > 0).length, prior: this.prior,
     };
   }
@@ -86,50 +124,50 @@ function counts(rows) {
   return { n_bids, n_offered };
 }
 
-function priorFit(lg, rows) {
-  const ref = PRIOR.budget / lg.budget;
-  return { prior: true, ref, shift: -Math.log(ref), a: [...PRIOR.a], beta: [...PRIOR.beta], sigma: PRIOR.sigma,
-    v: {}, u: {}, tau: 0, r2: NaN, ...counts(rows) };
-}
-
-function fitBids(rows) {
+/** Fit on this league's bid opportunities, starting from PRIOR; ref turns the league's dollars into the prior's. */
+function fitBids(rows, ref) {
   const rids = [...new Set(rows.map((r) => r.rid))].sort((a, b) => a - b);
   const ri = new Map(rids.map((r, k) => [r, k]));
-  const p = 3 + rids.length;
-  const x1 = rows.map((r) => Math.log1p(r.gain)), x2 = rows.map((r) => Math.log(r.budget));
-  const y = rows.map((r) => ((r.bid || 0) > 0 ? 1 : 0)), R = rows.map((r) => ri.get(r.rid));
+  const A0 = PRIOR.a, IA = PRIOR.infoA, K = A0.length, p = K + rids.length, tight = SD_OFTEN ** -2;
+  const XA = rows.map((r) => [1, Math.log1p(r.gain), Math.log(r.rank)]);
+  const y = rows.map((r) => ((r.bid || 0) > 0 ? 1 : 0)), R = rows.map((r) => K + ri.get(r.rid));
 
-  // participation: penalized logistic regression (convex), by Newton's method with step halving
+  // how often: logistic regression with Gaussian priors (convex), by Newton's method with step halving
+  const etaOf = (th, i) => th[0] + th[1] * XA[i][1] + th[2] * XA[i][2] + th[R[i]];
   const nll = (th) => {
     let s = 0;
     for (let i = 0; i < rows.length; i++) {
-      const eta = th[0] + th[1] * x1[i] + th[2] * x2[i] + th[3 + R[i]];
+      const eta = etaOf(th, i);
       s += (eta > 0 ? eta + Math.log1p(Math.exp(-eta)) : Math.log1p(Math.exp(eta))) - y[i] * eta;
     }
-    for (let k = 3; k < p; k++) s += 0.5 * th[k] * th[k];
+    for (let a = 0; a < K; a++) for (let b = 0; b < K; b++) s += 0.5 * (th[a] - A0[a]) * IA[a][b] * (th[b] - A0[b]);
+    for (let k = K; k < p; k++) s += 0.5 * tight * th[k] * th[k];
     return s;
   };
   let th = new Float64Array(p);
-  th.set([-6.0, 1.5, 0.3]);
+  th.set(A0);
   let f = nll(th);
   for (let it = 0; it < 100; it++) {
     const g = new Float64Array(p), H = Array.from({ length: p }, () => new Float64Array(p));
     for (let i = 0; i < rows.length; i++) {
-      const eta = th[0] + th[1] * x1[i] + th[2] * x2[i] + th[3 + R[i]];
-      const mu = 1 / (1 + Math.exp(-eta)), w = mu * (1 - mu), d = mu - y[i];
-      const x = [1, x1[i], x2[i]], j = 3 + R[i];
-      for (let a = 0; a < 3; a++) {
+      const mu = 1 / (1 + Math.exp(-etaOf(th, i))), w = mu * (1 - mu), d = mu - y[i], x = XA[i], j = R[i];
+      for (let a = 0; a < K; a++) {
         g[a] += d * x[a];
-        for (let b = 0; b < 3; b++) H[a][b] += w * x[a] * x[b];
+        for (let b = 0; b < K; b++) H[a][b] += w * x[a] * x[b];
         H[a][j] += w * x[a];
         H[j][a] += w * x[a];
       }
       g[j] += d;
       H[j][j] += w;
     }
-    for (let k = 3; k < p; k++) {
-      g[k] += th[k];
-      H[k][k] += 1;
+    for (let a = 0; a < K; a++)
+      for (let b = 0; b < K; b++) {
+        g[a] += IA[a][b] * (th[b] - A0[b]);
+        H[a][b] += IA[a][b];
+      }
+    for (let k = K; k < p; k++) {
+      g[k] += tight * th[k];
+      H[k][k] += tight;
     }
     const step = solveSPD(H, g);
     let t = 1, next, fn;
@@ -143,16 +181,21 @@ function fitBids(rows) {
     f = fn;
     if (done) break;
   }
-  const a = [th[0], th[1], th[2]];
-  const v = Object.fromEntries(rids.map((r) => [r, th[3 + ri.get(r)]]));
+  const v = Object.fromEntries(rids.map((r) => [r, th[K + ri.get(r)]]));
 
-  // bid size: least squares, then each manager's mean residual shrunk by empirical Bayes
-  const pos = rows.filter((r) => (r.bid || 0) > 0);
-  const X = pos.map((r) => [1, r.gain, Math.log(r.budget), r.leg]);
-  const Y = pos.map((r) => Math.log(Math.min(r.bid, r.budget)));
-  const beta = [...lstsq(X, Y)];
+  // how much: least squares with the prior as extra data, then each manager's mean residual, shrunk
+  const pos = rows.filter((r) => (r.bid || 0) > 0), IB = PRIOR.infoB;
+  const X = pos.map((r) => [1, r.gain, Math.log(Math.max(r.cap * ref, 1)), Math.log(r.rank)]);
+  const Y = pos.map((r) => Math.log(Math.min(r.bid, r.cap) * ref));
+  const N = IB.map((row) => Float64Array.from(row)), c = Float64Array.from(IB, (row) => row.reduce((s, x, k) => s + x * PRIOR.beta[k], 0));
+  X.forEach((x, i) => x.forEach((xa, a) => {
+    c[a] += xa * Y[i];
+    x.forEach((xb, b) => { N[a][b] += xa * xb; });
+  }));
+  const beta = [...solveSPD(N, c)];
   const res = Y.map((yy, i) => yy - X[i].reduce((s, x, k) => s + x * beta[k], 0));
-  const s2 = variance(res);
+  const rss = res.reduce((s, e) => s + e * e, 0);
+  const s2 = (rss + PRIOR.bids * PRIOR.sigma ** 2) / (pos.length + PRIOR.bids);
   const by = new Map();
   pos.forEach((r, i) => {
     const e = by.get(r.rid) || [0, 0];
@@ -160,11 +203,9 @@ function fitBids(rows) {
     e[1] += 1;
     by.set(r.rid, e);
   });
-  const means = [...by].map(([rid, [s, n]]) => [rid, s / n, n]);
-  const tau2 = Math.max(variance(means.map((m) => m[1])) - s2 / mean(means.map((m) => m[2])), 0);
-  const u = Object.fromEntries(means.map(([rid, m, n]) => [rid, tau2 > 0 ? (m * n) / (n + s2 / tau2) : 0]));
-  return { prior: false, ref: 1, shift: 0, a, beta, sigma: Math.sqrt(s2), v, u, tau: Math.sqrt(tau2),
-    r2: 1 - s2 / variance(Y), ...counts(rows) };
+  const u = Object.fromEntries([...by].map(([rid, [s, n]]) => [rid, s / (n + s2 / SD_HARD ** 2)]));
+  return { prior: pos.length < MIN_BIDS, ref, shift: -Math.log(ref), a: [...th.slice(0, K)], beta, sigma: Math.sqrt(s2), v, u,
+    r2: 1 - rss / pos.length / variance(Y), ...counts(rows) };
 }
 
 /** Weakest starter a player of each position would displace. */
@@ -196,56 +237,77 @@ export function gain(lg, roster, pid, w0, w1, cache = null) {
   return tot / (last - w0 + 1);
 }
 
-export function bidHistory(lg) {
-  const rows = [];
-  for (let leg = 1; leg <= lg.leg; leg++) {
-    const tx = lg.tx[leg];
-    const chop = tx.find((t) => t.type === "chopped");
-    const chopTime = chop ? chop.status_updated : null;
-    const runs = [...new Set(tx.filter((t) => t.type === "waiver").map((t) => t.status_updated))].sort((a, b) => a - b);
-    const ms = new Map(lg.matchups[leg].map((m) => [m.roster_id, m]));
-    for (const run of runs) {
-      const claims = tx.filter((t) => t.type === "waiver" && t.status_updated === run);
-      const postChop = chopTime !== null && run > chopTime;
-      const w0 = postChop ? leg + 1 : leg;
-      let offered = new Set(claims.map((t) => Object.keys(t.adds)[0]));
-      if (postChop && chop.drops) for (const p of Object.keys(chop.drops)) offered.add(p);
-      offered = [...offered].filter((p) => POS.includes(lg.pos(p)));
-      // budgets just before this run
-      const spent = new Map();
-      const addS = (r, x) => spent.set(r, (spent.get(r) || 0) + x);
-      for (let l2 = 1; l2 <= leg; l2++) {
-        for (const t of lg.tx[l2]) {
-          if (t.status !== "complete" || t.status_updated >= run) continue;
-          if (t.type === "waiver") addS(t.roster_ids[0], t.settings.waiver_bid);
-          else if (t.type === "trade")
-            for (const wb of t.waiver_budget || []) {
-              addS(wb.sender, wb.amount);
-              addS(wb.receiver, -wb.amount);
-            }
-        }
-      }
-      const bids = new Map(), winners = new Set();
-      for (const t of claims) {
-        const key = `${t.roster_ids[0]}|${Object.keys(t.adds)[0]}`;
-        bids.set(key, Math.max(bids.get(key) || 0, t.settings.waiver_bid));
-        if (t.status === "complete") winners.add(key);
-      }
-      const choppedRid = chop && postChop ? chop.roster_ids[0] : null;
-      const cache = new Map();
-      for (const [rid, m] of ms) {
-        const roster = m.players || [];
-        if (!roster.length || rid === choppedRid) continue;
-        const budget = lg.budget - (spent.get(rid) || 0);
-        for (const pid of offered) {
-          if (roster.includes(pid)) continue;
-          const key = `${rid}|${pid}`;
-          rows.push({ leg, run, rid, pid, budget, gain: gain(lg, roster, pid, w0, w0 + HORIZON - 1, cache),
-            bid: bids.has(key) ? bids.get(key) : null, won: winners.has(key) });
-        }
-      }
-    }
+/**
+ * Every roster still in as it stood just before time `at`: today's rosters with each later completed transaction undone, newest
+ * first. A finished week's matchups can't be used for this: Sleeper lets some of the waiver run that follows the chop
+ * into them, so they hold players the auction was still about to sell.
+ */
+export function rostersAt(lg, at) {
+  const ros = new Map([...lg.rosters].map(([r, x]) => [r, new Set(x.players || [])]));
+  const done = Object.values(lg.tx).flat().filter((t) => t.status === "complete" && t.status_updated >= at);
+  // same time stamp: one waiver run, processed from the highest bid down
+  done.sort((a, b) => b.status_updated - a.status_updated || ((b.settings || {}).seq ?? 0) - ((a.settings || {}).seq ?? 0));
+  for (const t of done) {
+    if (t.type !== "chopped") for (const [p, r] of Object.entries(t.adds || {})) ros.get(r)?.delete(p);
+    for (const [p, r] of Object.entries(t.drops || {})) ros.get(r)?.add(p);
   }
+  for (const t of Object.values(lg.tx).flat()) if (t.type === "chopped" && t.status_updated < at) ros.delete(t.roster_ids[0]);
+  return new Map([...ros].map(([r, s]) => [r, [...s]]));
+}
+
+function budgetsAt(lg, log, time) {
+  const left = new Map([...lg.rosters.keys()].map((rid) => [rid, lg.budget])), add = (rid, x) => left.set(rid, left.get(rid) + x);
+  for (const t of log) {
+    if (t.status_updated >= time) break;
+    if (t.type === "waiver") add(t.roster_ids[0], -t.settings.waiver_bid);
+    else if (t.type === "trade")
+      for (const wb of t.waiver_budget || []) {
+        add(wb.sender, -wb.amount);
+        add(wb.receiver, wb.amount);
+      }
+  }
+  return left;
+}
+
+/** One row per chopped roster's auction, manager with FAAB left and player on offer, as things stood just before it. */
+export function bidHistory(lg) {
+  const weeks = Object.keys(lg.tx).map(Number).sort((a, b) => a - b), every = weeks.flatMap((w) => lg.tx[w]);
+  const log = every.filter((t) => t.status === "complete").sort((a, b) => a.status_updated - b.status_updated);
+  const chops = weeks.flatMap((w) => lg.tx[w].filter((t) => t.type === "chopped").map((t) => [w, t]));
+  const runs = new Map();
+  for (const t of every)
+    if (t.type === "waiver") {
+      if (!runs.has(t.status_updated)) runs.set(t.status_updated, []);
+      runs.get(t.status_updated).push(t);
+    }
+  const times = [...runs.keys()].sort((a, b) => a - b), rows = [], dead = new Set();
+  chops.forEach(([leg, chop], k) => {
+    const out = chop.roster_ids[0], start = chop.status_updated, end = k + 1 < chops.length ? chops[k + 1][1].status_updated : Infinity;
+    dead.add(out);
+    const pool = (chop.drops ? Object.keys(chop.drops) : rostersAt(lg, start).get(out)).filter((p) => POS.includes(lg.pos(p)));
+    // the run that sold his roster: the first one after the chop with a claim on one of his players
+    const run = times.find((r) => r > start && r < end && runs.get(r).some((t) => Object.keys(t.adds || {}).some((p) => pool.includes(p))));
+    if (run === undefined) return;
+    const bids = new Map();
+    for (const t of runs.get(run))
+      for (const p of Object.keys(t.adds || {})) {
+        const key = `${t.roster_ids[0]}|${p}`;
+        bids.set(key, Math.max(bids.get(key) || 0, t.settings.waiver_bid));
+      }
+    const ros = rostersAt(lg, run), left = budgetsAt(lg, log, run);
+    const budgets = new Map([...ros].filter(([rid, r]) => r.length && !dead.has(rid)).map(([rid]) => [rid, left.get(rid)]).sort((a, b) => a[0] - b[0]));
+    const caps = bidCaps(budgets), cache = new Map(), gains = new Map(), sum = new Float64Array(pool.length);
+    for (const [rid, budget] of budgets) {
+      if (budget <= 0) continue;
+      const roster = [...ros.get(rid)].sort(), g = pool.map((p) => gain(lg, roster, p, leg + 1, leg + HORIZON, cache));
+      gains.set(rid, g);
+      g.forEach((x, j) => { sum[j] += x; });
+    }
+    const rank = poolRanks(sum);
+    for (const [rid, g] of gains)
+      pool.forEach((pid, j) => rows.push({ leg, run, rid, pid, budget: budgets.get(rid), cap: caps.get(rid), gain: g[j], rank: rank[j],
+        bid: bids.get(`${rid}|${pid}`) ?? null }));
+  });
   return rows;
 }
 
@@ -290,20 +352,21 @@ export function faabHistory(lg) {
 }
 
 /**
- * The highest rival bid's distribution, exactly: cdf[b] = P(top bid <= $b) for b = 0 .. the largest rival budget
- * (0 = nobody bids). rivals: Map rid -> budget, gains: Map rid -> gain. Each rival bids with probability p_bid, a
- * lognormal amount rounded to whole dollars and capped at the budget, independently of the others, so the chance
- * that none of them tops $b is a product over rivals. (auction.py draws 200,000 of these instead.)
+ * The highest rival bid's distribution, exactly: cdf[b] = P(top bid <= $b) for b = 0 .. the largest cap (0 = nobody
+ * bids), on the player ranked `rank` in the pool. caps: Map rid -> the most he would bid (bidCaps), gains: Map rid ->
+ * gain. Each rival bids with probability p_bid, a lognormal amount rounded to whole dollars and cut off at his cap,
+ * independently of the others, so the chance that none of them tops $b is a product over rivals. (auction.py draws
+ * 200,000 of these instead.)
  */
-export function topRivalCdf(bm, rivals, gains, leg) {
+export function topRivalCdf(bm, caps, gains, rank) {
   let hi = 0;
-  for (const budget of rivals.values()) hi = Math.max(hi, budget);
+  for (const cap of caps.values()) hi = Math.max(hi, cap);
   const cdf = new Float64Array(Math.max(0, Math.trunc(hi)) + 1).fill(1);
-  for (const [rid, budget] of rivals) {
-    if (budget <= 0) continue;
-    const g = gains.get(rid), q = bm.p_bid(rid, g, budget), m = bm.mu(rid, g, budget, leg), sigma = bm.sigma;
-    // round(x) <= b when x < b + 0.5; at b >= budget the cap makes it certain
-    for (let b = 0; b < budget && b < cdf.length; b++) cdf[b] *= 1 - q + q * ndtr((Math.log(b + 0.5) - m) / sigma);
+  for (const [rid, cap] of caps) {
+    if (cap <= 0) continue;
+    const g = gains.get(rid), q = bm.p_bid(rid, g, rank), m = bm.mu(rid, g, cap, rank), sigma = bm.sigma;
+    // round(x) <= b when x < b + 0.5; at b >= cap the cut-off makes it certain
+    for (let b = 0; b < cap && b < cdf.length; b++) cdf[b] *= 1 - q + q * ndtr((Math.log(b + 0.5) - m) / sigma);
   }
   return cdf;
 }
@@ -335,7 +398,7 @@ export function priceBacktest(lg, bm) {
   for (const rs of byRun.values()) {
     const bids = rs.filter((r) => (r.bid || 0) > 0);
     if (!bids.length || Math.max(...bids.map((r) => r.bid)) < (15 * lg.budget) / 200) continue; // contested: $15+ in a $200 league
-    const cdf = topRivalCdf(bm, new Map(rs.map((r) => [r.rid, r.budget])), new Map(rs.map((r) => [r.rid, r.gain])), rs[0].leg);
+    const cdf = topRivalCdf(bm, new Map(rs.map((r) => [r.rid, r.cap])), new Map(rs.map((r) => [r.rid, r.gain])), rs[0].rank);
     const actual = Math.max(...bids.map((r) => r.bid)), at = (b) => (b < 0 ? 0 : b < cdf.length ? cdf[b] : 1);
     out.push({ leg: rs[0].leg, player: lg.label(rs[0].pid), actual, p10: topRivalQuantile(cdf, 0.1), median: topRivalQuantile(cdf, 0.5),
       p90: topRivalQuantile(cdf, 0.9), pct_rank: at(actual - 1) + 0.5 * (at(actual) - at(actual - 1)) });

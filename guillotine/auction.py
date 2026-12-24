@@ -1,28 +1,48 @@
-"""Rival FAAB bid model, fit from every bid this league has placed (winning and losing).
+"""Rival FAAB bid model, fit from every bid this league has placed on chopped players (winning and losing).
 
-For each waiver run, each alive manager j and each player i that was on offer (chopped roster
-or anything that drew a bid), compute
+At each waiver run that sells a chopped roster, for each alive manager j with FAAB left and each player i of
+that roster, compute
     gain_ji = average weekly lineup points j gains by adding i over the next 4 weeks
             = mean_w max(0, proj_iw - weakest starter i could replace in j's lineup)
+    rank_i  = where i stands in that roster by gain, averaged over the managers with FAAB left (ties share a rank)
+    cap_j   = the most j would ever bid: j's budget, or $1 more than the richest other team has left
 and fit a hurdle model
-    P(bid > 0)          = logistic(a0 + a1 * log(1 + gain) + a2 * log(budget) + v_j)
-    log(bid) | bid > 0  = b0 + b1 * gain + b2 * log(budget) + b3 * leg + u_j + e,  e ~ N(0, s^2)
-v_j (how often j bids) and u_j (how hard j bids) are manager effects shrunk toward 0:
-v_j by a N(0, 1) prior, u_j by empirical Bayes. Bids are capped at the budget.
+    P(bid > 0)          = logistic(a0 + a1 * log(1 + gain) + a2 * log(rank) + v_j)
+    log(bid) | bid > 0  = b0 + b1 * gain + b2 * log(cap_j) + b3 * log(rank) + u_j + e,  e ~ N(0, s^2),  bids cut off at cap_j
+v_j (how often j bids) and u_j (how hard j bids) are manager effects shrunk toward 0 by N(0, SD_OFTEN^2) and
+N(0, SD_HARD^2) priors; both sds are maximum likelihood estimates over two seasons.
 
-A league with fewer than MIN_BIDS bids so far (new, or early in the season) can't support that fit, so it
-gets PRIOR: the same model fit on a 17-team $200 league (weeks 1-7, 142 bids), with no manager effects and
-budgets in units of the league's starting FAAB, so a $1000 league bids 5x the dollars.
+Why these terms: managers go after the best names on the roster first, so the same lineup gain draws fewer and lower
+bids further down the list. Everyone's remaining FAAB is public, and none of the 427 bids in two seasons of a 17-team
+$200 league went over cap_j, while the richest team often bid exactly that. There is no week trend: prices fall late in
+a season because budgets do, which cap_j carries.
+
+PRIOR is this model fit on those two seasons. It starts every league off, in units of its starting FAAB (a $1000
+league bids 5x the dollars), and counts as PRIOR["bids"] bids next to the league's own.
 """
 from common import *  # noqa: F401,F403
 from common import League, POS, best_lineup, eligible, np
-from scipy.optimize import minimize
 
 HORIZON = 4
-MIN_BIDS = 20
-PRIOR = {"a": [-3.1959181701605246, 1.7018781859274152, -0.27955391252144474],
-         "beta": [-0.09015987071757711, 0.1765344719074891, 0.2882372787789881, 0.0852055796510904],
-         "sigma": 0.9287977672850494, "budget": 200}
+MIN_BIDS = 20  # under this many bids the sheet says the numbers are mostly the prior's
+SD_OFTEN, SD_HARD = 1.0, 0.37
+# info_a, info_b: the information (X'WX, X'X) in "bids" of the prior's bids and the chances that came with them
+PRIOR = {"a": [-1.944, 0.853, -0.887], "beta": [0.6127, 0.05411, 0.5028, -0.575], "sigma": 0.9845, "budget": 200, "bids": 50,
+         "info_a": [[33.04, 45.69, 41.26], [45.69, 83.16, 41.86], [41.26, 41.86, 73.22]],
+         "info_b": [[50.0, 254.3, 226.1, 50.66],
+                    [254.3, 2044.0, 1183.0, 153.1],
+                    [226.1, 1183.0, 1073.0, 228.7],
+                    [50.66, 153.1, 228.7, 81.12]]}
+
+
+def bid_caps(budgets):
+    """The most each team would bid, given every alive team's FAAB: its own, or $1 more than the richest other team has."""
+    return {r: min(b, max((x for q, x in budgets.items() if q != r), default=0) + 1) for r, b in budgets.items()}
+
+
+def pool_ranks(v):
+    """Ranks from the highest value (1) down; equal values share the average of their ranks."""
+    return [sum(y > x for y in v) + (sum(y == x for y in v) + 1) / 2 for x in v]
 
 
 def _minelig(lg, roster, w, val=None):
@@ -53,138 +73,147 @@ def gain(lg, roster, pid, w0, w1, cache=None):
     return tot / len(weeks)
 
 
+def _rosters_at(lg, log, time):
+    """Every roster just before `time`: today's, with each completed transaction since then rolled back."""
+    ros = {rid: set(r.get("players") or []) for rid, r in lg.rosters.items()}
+    for t in reversed(log):
+        if t["status_updated"] < time:
+            break
+        for p, rid in (t.get("adds") or {}).items():
+            ros[rid].discard(p)
+        for p, rid in (t.get("drops") or {}).items():
+            ros[rid].add(p)
+    return ros
+
+
+def _budgets_at(lg, log, time):
+    left = {rid: lg.budget for rid in lg.rosters}
+    for t in log:
+        if t["status_updated"] >= time:
+            break
+        if t["type"] == "waiver":
+            left[t["roster_ids"][0]] -= t["settings"]["waiver_bid"]
+        elif t["type"] == "trade":
+            for wb in t.get("waiver_budget") or []:
+                left[wb["sender"]] -= wb["amount"]
+                left[wb["receiver"]] += wb["amount"]
+    return left
+
+
 def bid_history(lg):
-    rows = []
-    for leg in range(1, lg.leg + 1):
-        tx = lg.tx[leg]
-        chop = next((t for t in tx if t["type"] == "chopped"), None)
-        chop_time = chop["status_updated"] if chop else None
-        runs = sorted({t["status_updated"] for t in tx if t["type"] == "waiver"})
-        ms = {m["roster_id"]: m for m in lg.matchups[leg]}
-        for run in runs:
-            claims = [t for t in tx if t["type"] == "waiver" and t["status_updated"] == run]
-            post_chop = chop_time is not None and run > chop_time
-            w0 = leg + 1 if post_chop else leg
-            offered = {list(t["adds"])[0] for t in claims}
-            if post_chop and chop.get("drops"):
-                offered |= set(chop["drops"])
-            offered = {p for p in offered if lg.pos(p) in POS}
-            # budgets just before this run
-            spent = {}
-            for l2 in range(1, leg + 1):
-                for t in lg.tx[l2]:
-                    if t["status"] != "complete" or t["status_updated"] >= run:
-                        continue
-                    if t["type"] == "waiver":
-                        r = t["roster_ids"][0]
-                        spent[r] = spent.get(r, 0) + t["settings"]["waiver_bid"]
-                    elif t["type"] == "trade":
-                        for wb in t.get("waiver_budget") or []:
-                            spent[wb["sender"]] = spent.get(wb["sender"], 0) + wb["amount"]
-                            spent[wb["receiver"]] = spent.get(wb["receiver"], 0) - wb["amount"]
-            bids = {}
-            for t in claims:
-                key = (t["roster_ids"][0], list(t["adds"])[0])
-                bids[key] = max(bids.get(key, 0), t["settings"]["waiver_bid"])
-            winners = {(t["roster_ids"][0], list(t["adds"])[0]) for t in claims if t["status"] == "complete"}
-            chopped_rid = chop["roster_ids"][0] if (chop and post_chop) else None
-            cache = {}
-            for rid, m in ms.items():
-                roster = m.get("players") or []
-                if not roster or rid == chopped_rid:
-                    continue
-                budget = lg.budget - spent.get(rid, 0)
-                for pid in offered:
-                    if pid in roster:
-                        continue
-                    rows.append({
-                        "leg": leg, "run": run, "rid": rid, "pid": pid, "budget": budget,
-                        "gain": gain(lg, roster, pid, w0, w0 + HORIZON - 1, cache),
-                        "bid": bids.get((rid, pid), 0) if (rid, pid) in bids else None,
-                        "won": (rid, pid) in winners,
-                    })
+    """One row per chopped roster's auction, manager with FAAB left and player on offer, as things stood just before it."""
+    every = [t for w in sorted(lg.tx) for t in lg.tx[w]]
+    log = sorted((t for t in every if t["status"] == "complete"), key=lambda t: t["status_updated"])
+    chops = [(w, t) for w in sorted(lg.tx) for t in lg.tx[w] if t["type"] == "chopped"]
+    runs = {}
+    for t in every:
+        if t["type"] == "waiver":
+            runs.setdefault(t["status_updated"], []).append(t)
+    rows, dead = [], set()
+    for k, (leg, chop) in enumerate(chops):
+        out, start = chop["roster_ids"][0], chop["status_updated"]
+        end = chops[k + 1][1]["status_updated"] if k + 1 < len(chops) else np.inf
+        dead.add(out)
+        pool = [p for p in (chop.get("drops") or _rosters_at(lg, log, start)[out]) if lg.pos(p) in POS]
+        # the run that sold his roster: the first one after the chop with a claim on one of his players
+        run = min((r for r, cl in runs.items() if start < r < end and any(p in pool for t in cl for p in t["adds"] or {})), default=None)
+        if run is None:
+            continue
+        bids = {}
+        for t in runs[run]:
+            for p in t["adds"] or {}:
+                bids[t["roster_ids"][0], p] = max(bids.get((t["roster_ids"][0], p), 0), t["settings"]["waiver_bid"])
+        ros, left = _rosters_at(lg, log, run), _budgets_at(lg, log, run)
+        budgets = {rid: left[rid] for rid in sorted(ros) if ros[rid] and rid not in dead}
+        caps, cache = bid_caps(budgets), {}
+        bidders = {rid: sorted(ros[rid]) for rid, b in budgets.items() if b > 0}
+        gains = {rid: [gain(lg, r, p, leg + 1, leg + HORIZON, cache) for p in pool] for rid, r in bidders.items()}
+        rank = pool_ranks([sum(g) for g in zip(*gains.values())])
+        for rid, g in gains.items():
+            for j, p in enumerate(pool):
+                rows.append({"leg": leg, "run": run, "rid": rid, "pid": p, "budget": budgets[rid], "cap": caps[rid], "gain": g[j],
+                             "rank": rank[j], "bid": bids.get((rid, p))})
     return rows
 
 
 class BidModel:
     def __init__(self, lg):
         self.lg = lg
-        rows = [r for r in bid_history(lg) if r["budget"] > 0]
-        self.rows = rows
-        self.ref, self.shift = 1.0, 0.0  # budget scale and log-bid shift; only the prior uses them
-        if sum(1 for r in rows if (r["bid"] or 0) > 0) < MIN_BIDS:
-            self._use_prior(rows)
-            return
-        self.prior = False
+        rows = self.rows = bid_history(lg)
+        self.ref = PRIOR["budget"] / lg.budget  # this league's dollars -> the prior's
+        self.shift = -float(np.log(self.ref))
         rids = sorted({r["rid"] for r in rows})
         ri = {rid: k for k, rid in enumerate(rids)}
-        R = np.array([ri[r["rid"]] for r in rows])
-        x1 = np.log1p(np.array([r["gain"] for r in rows]))
-        x2 = np.log(np.array([r["budget"] for r in rows], float))
+        R = np.array([ri[r["rid"]] for r in rows], int)
+        n, m = len(rows), len(rids)
         y = np.array([1.0 if (r["bid"] or 0) > 0 else 0.0 for r in rows])
+        self.n_bids = {rid: int(y[R == ri[rid]].sum()) for rid in rids}
+        self.n_offered = {rid: int((R == ri[rid]).sum()) for rid in rids}
+        self.prior = y.sum() < MIN_BIDS
+
+        # how often: logistic regression with Gaussian priors (convex), by Newton's method with step halving
+        M = np.zeros((n, 3 + m))
+        M[:, 0], M[:, 1], M[:, 2] = 1.0, np.log1p([r["gain"] for r in rows]), np.log([r["rank"] for r in rows])
+        M[np.arange(n), 3 + R] = 1.0
+        prec = np.diag(np.r_[0.0, 0.0, 0.0, np.full(m, SD_OFTEN ** -2.0)])
+        prec[:3, :3] = PRIOR["info_a"]
+        th0 = np.r_[PRIOR["a"], np.zeros(m)]
 
         def nll(th):
-            v = th[3:]
-            eta = th[0] + th[1] * x1 + th[2] * x2 + v[R]
-            return np.sum(np.logaddexp(0, eta) - y * eta) + 0.5 * np.sum(v ** 2)
+            eta = M @ th
+            return np.sum(np.logaddexp(0, eta) - y * eta) + 0.5 * (th - th0) @ prec @ (th - th0)
 
-        th = minimize(nll, np.r_[-6.0, 1.5, 0.3, np.zeros(len(rids))], method="L-BFGS-B").x
+        th, f = th0, nll(th0)
+        for _ in range(100):
+            q = 1 / (1 + np.exp(-(M @ th)))
+            step = np.linalg.solve((M * (q * (1 - q))[:, None]).T @ M + prec, M.T @ (q - y) + prec @ (th - th0))
+            t = 1.0
+            while (fn := nll(th - t * step)) > f and t > 1e-10:
+                t /= 2
+            th, done, f = th - t * step, f - fn < 1e-12 * (1 + abs(f)), fn
+            if done:
+                break
         self.a = th[:3]
         self.v = {rid: float(th[3 + ri[rid]]) for rid in rids}
 
+        # how much: least squares with the prior as extra data, then each manager's mean residual, shrunk
         pos = [r for r in rows if (r["bid"] or 0) > 0]
-        X = np.column_stack([np.ones(len(pos)), [r["gain"] for r in pos], np.log([r["budget"] for r in pos]), [r["leg"] for r in pos]])
-        Y = np.log([min(r["bid"], r["budget"]) for r in pos])
-        beta, *_ = np.linalg.lstsq(X, Y, rcond=None)
-        res = Y - X @ beta
-        prid = np.array([r["rid"] for r in pos])
-        s2 = res.var()
-        means = {rid: (res[prid == rid].mean(), int((prid == rid).sum())) for rid in set(prid)}
-        tau2 = max(np.var([m for m, n in means.values()]) - s2 / np.mean([n for m, n in means.values()]), 0.0)
-        self.u = {rid: (m * n / (n + s2 / tau2) if tau2 > 0 else 0.0) for rid, (m, n) in means.items()}
-        self.n_bids = {rid: int(((prid == rid)).sum()) for rid in rids}
-        self.n_offered = {rid: int((R == ri[rid]).sum()) for rid in rids}
-        self.beta = beta
+        k0, info = PRIOR["bids"], np.array(PRIOR["info_b"])
+        X = np.array([[1.0, r["gain"], np.log(max(r["cap"] * self.ref, 1)), np.log(r["rank"])] for r in pos]).reshape(-1, 4)
+        Y = np.array([np.log(min(r["bid"], r["cap"]) * self.ref) for r in pos])
+        self.beta = np.linalg.solve(X.T @ X + info, X.T @ Y + info @ PRIOR["beta"])
+        res = Y - X @ self.beta
+        s2 = (res @ res + k0 * PRIOR["sigma"] ** 2) / (len(pos) + k0)
+        prid = np.array([r["rid"] for r in pos], int)
+        self.u = {rid: float(res[prid == rid].sum() / ((prid == rid).sum() + s2 / SD_HARD ** 2)) for rid in sorted(set(prid.tolist()))}
         self.sigma = float(np.sqrt(s2))
-        self.tau = float(np.sqrt(tau2))
-        self.r2 = float(1 - res.var() / Y.var())
+        self.r2 = float("nan") if self.prior else float(1 - res @ res / len(pos) / Y.var())
 
-    def _use_prior(self, rows):
-        self.prior = True
-        self.ref = PRIOR["budget"] / self.lg.budget
-        self.shift = -float(np.log(self.ref))
-        self.a, self.beta, self.sigma = np.array(PRIOR["a"]), np.array(PRIOR["beta"]), PRIOR["sigma"]
-        self.v, self.u, self.tau, self.r2 = {}, {}, 0.0, float("nan")
-        rids = {r["rid"] for r in rows}
-        self.n_bids = {rid: sum(1 for r in rows if r["rid"] == rid and (r["bid"] or 0) > 0) for rid in rids}
-        self.n_offered = {rid: sum(1 for r in rows if r["rid"] == rid) for rid in rids}
+    def p_bid(self, rid, g, rank):
+        return 1 / (1 + np.exp(-(self.a[0] + self.a[1] * np.log1p(g) + self.a[2] * np.log(rank) + self.v.get(rid, 0.0))))
 
-    def p_bid(self, rid, g, budget):
-        eta = self.a[0] + self.a[1] * np.log1p(g) + self.a[2] * np.log(max(budget * self.ref, 1)) + self.v.get(rid, 0.0)
-        return 1 / (1 + np.exp(-eta))
+    def mu(self, rid, g, cap, rank):
+        return (self.beta[0] + self.shift + self.beta[1] * g + self.beta[2] * np.log(max(cap * self.ref, 1))
+                + self.beta[3] * np.log(rank) + self.u.get(rid, 0.0))
 
-    def mu(self, rid, g, budget, leg):
-        return (self.beta[0] + self.shift + self.beta[1] * g + self.beta[2] * np.log(max(budget * self.ref, 1))
-                + self.beta[3] * leg + self.u.get(rid, 0.0))
+    def median_bid(self, rid, g, cap, rank):
+        return min(float(np.exp(self.mu(rid, g, cap, rank))), cap)
 
-    def median_bid(self, rid, g, budget, leg):
-        return min(float(np.exp(self.mu(rid, g, budget, leg))), budget)
-
-    def sample(self, rid, g, budget, leg, rng, size):
+    def sample(self, rid, g, cap, rank, rng, size):
         """Rival bids in whole dollars (0 = no bid)."""
-        if budget <= 0:
+        if cap <= 0:
             return np.zeros(size)
-        bid = rng.random(size) < self.p_bid(rid, g, budget)
-        amt = np.minimum(np.round(np.exp(self.mu(rid, g, budget, leg) + self.sigma * rng.standard_normal(size))), budget)
+        bid = rng.random(size) < self.p_bid(rid, g, rank)
+        amt = np.minimum(np.round(np.exp(self.mu(rid, g, cap, rank) + self.sigma * rng.standard_normal(size))), cap)
         return np.where(bid, amt, 0.0)
 
     def summary(self):
         return {
-            "participation": {k: round(float(x), 3) for k, x in zip(("a0", "a_log1p_gain", "a_log_budget"), self.a)},
-            "size": {k: round(float(x), 3) for k, x in zip(("b0", "b_gain", "b_log_budget", "b_leg"), self.beta)}
-            | {"sigma": round(self.sigma, 3), "tau": round(self.tau, 3), "r2": round(self.r2, 3)},
+            "participation": {k: round(float(x), 3) for k, x in zip(("a0", "a_log1p_gain", "a_log_rank"), self.a)},
+            "size": {k: round(float(x), 3) for k, x in zip(("b0", "b_gain", "b_log_cap", "b_log_rank"), self.beta)}
+            | {"sigma": round(self.sigma, 3), "r2": round(self.r2, 3)},
             "n_rows": len(self.rows), "n_bids": int(sum(1 for r in self.rows if (r["bid"] or 0) > 0)),
-            "prior": self.prior,
+            "prior": bool(self.prior),
         }
 
 
@@ -225,11 +254,11 @@ def faab_history(lg):
     return rows
 
 
-def top_rival_bids(bm, rivals, gains, leg, rng, n=200000):
-    """Draws of the highest rival bid. rivals: {rid: budget}, gains: {rid: gain}."""
+def top_rival_bids(bm, caps, gains, rank, rng, n=200000):
+    """Draws of the highest rival bid on the player ranked `rank` in the pool. caps: {rid: the most he would bid}, gains: {rid: gain}."""
     top = np.zeros(n)
-    for rid, budget in rivals.items():
-        top = np.maximum(top, bm.sample(rid, gains[rid], budget, leg, rng, n))
+    for rid, cap in caps.items():
+        top = np.maximum(top, bm.sample(rid, gains[rid], cap, rank, rng, n))
     return top
 
 
@@ -254,7 +283,7 @@ def price_backtest(lg, bm, seed=5):
         bids = [r for r in rs if (r["bid"] or 0) > 0]
         if not bids or max(r["bid"] for r in bids) < 15 * lg.budget / 200:  # contested: $15+ in a $200 league
             continue
-        top = top_rival_bids(bm, {r["rid"]: r["budget"] for r in rs}, {r["rid"]: r["gain"] for r in rs}, rs[0]["leg"], rng, 40000)
+        top = top_rival_bids(bm, {r["rid"]: r["cap"] for r in rs}, {r["rid"]: r["gain"] for r in rs}, rs[0]["rank"], rng, 40000)
         actual = max(r["bid"] for r in bids)
         out.append({"leg": rs[0]["leg"], "player": lg.label(pid), "actual": actual,
                     "p10": float(np.quantile(top, 0.1)), "median": float(np.median(top)), "p90": float(np.quantile(top, 0.9)),

@@ -1,119 +1,63 @@
-// Renders the last real results.json with report.py and with report.js and checks the HTML is identical.
-// guillotine/out/ holds a real league and is gitignored, so this skips itself when it's missing (as on CI).
-// Nothing from it is written anywhere; the HTML only lives in memory here.
+// The sheet, end to end: a league through the whole pipeline (at a fraction of the sims) and onto the page, for every
+// kind of week. What it says has to follow from the results, and its sections have to be the ones the page's rail knows.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { render } from "../src/report.js";
+import { readFileSync } from "node:fs";
+import { League } from "../src/league.js";
+import { InlinePool } from "../src/pool.js";
+import { pct, pp, render, short } from "../src/report.js";
+import { runAll } from "../src/run.js";
+import { HAVE_DATA, loadLocal } from "./local-data.js";
+import { liveRaw, syntheticRaw } from "./synthetic.js";
 
-const GDIR = fileURLToPath(new URL("../../guillotine/", import.meta.url));
-const RESULTS = GDIR + "out/results.json";
-const PY = GDIR + ".venv/bin/python";
-const READY = existsSync(RESULTS) && existsSync(PY);
+const app = readFileSync(new URL("../src/app.js", import.meta.url), "utf8");
+const RULES = [...app.slice(app.indexOf("const RULES"), app.indexOf("];", app.indexOf("const RULES"))).matchAll(/\[\/(.+?)\/, "([a-z-]+)"/g)].map((m) => [new RegExp(m[1]), m[2]]);
+const LINKS = new Map([...app.slice(app.indexOf("const CALLS"), app.indexOf("};", app.indexOf("const CALLS"))).matchAll(/"?([A-Z][A-Za-z ]+)"?: "([a-z-]+)"/g)].map((m) => [m[1], m[2]]));
+const text = (html) => html.replace(/<[^>]+>/g, "").replaceAll("&#x27;", "'").replaceAll("&amp;", "&");
 
-// Variants are made on the Python side so float-ness survives (JSON.parse turns 445.0 into 445) and
-// report.py and report.js see exactly the same object.
-const VARIANTS = `
-import json, os, sys, tempfile
-sys.path.insert(0, sys.argv[1])
-import report
+const broke = () => { const raw = syntheticRaw({ budget: 200 }); raw.rosters.find((r) => r.roster_id === 5).settings.waiver_budget_used = 200; return raw; };
+const CASES = { "on waivers now": [() => syntheticRaw({ budget: 200 }), 5], "mid-week": [() => syntheticRaw({ waived: true, budget: 200 }), 6], "a week under way": [liveRaw, 5], "no FAAB left": [broke, 5],
+  "a peek": [() => syntheticRaw({ waived: true }), 5, { assumeChopped: { rid: 3, p_chop: 0.97 } }], ...(HAVE_DATA ? { "the league snapshot": [loadLocal, "dpasceri"] } : {}) };
 
-def variant(name):
-    r = json.load(open(sys.argv[2]))
-    if name == "prior":
-        r["bid_model"]["prior"] = True
-        r["bid_model"]["size"]["r2"] = float("nan")
-    elif name == "pending":  # flip whichever way the file has it
-        r["pending"] = None if r.get("pending") else {"owner": r["scenarios"][0]["owner"]}
-    elif name == "peek":  # a peek at next week: the likeliest chop is assumed, so its auction is the only one
-        sc = r["scenarios"][0]
-        sc["known"], sc["assumed"], sc["p_chop"] = False, True, 0.973
-        r["scenarios"] = [sc]
-        r["pending"] = {"owner": sc["owner"], "n": len(sc["players"]), "assumed": True, "p_chop": 0.973}
-    elif name == "no_live":
-        r["live"] = None
-    elif name == "live_in_progress" and r.get("live"):
-        r["live"]["in_progress"] = ["A @ B", "C & D"]
-    elif name == "no_used":
-        r["dynamic"].pop("used", None)
-    elif name == "me_first":
-        r["power"].sort(key=lambda x: not x["me"])
-    elif name == "me_last":
-        r["power"].sort(key=lambda x: bool(x["me"]))
-    elif name in ("no_faab", "priced_out"):  # no bid in any grid beats skipping
-        for sc in r["scenarios"]:
-            for pl in sc["players"]:
-                if pl.get("bid"):
-                    pl["bid"]["best_bid"] = 0
-        if name == "no_faab":
-            r["faab_me"] = 1
-    elif name == "budget_1000":  # a $1000 league: dollar thresholds scale
-        r["faab_pace"]["start_total"] *= 5
-        for x in r["power"]:
-            x["faab"] *= 5
-    elif name == "switched_policy":  # this league's sims clearly favor another bidding style
-        D = r["dynamic"]
-        D["default"] = {"m_early": 0.75, "m_late": 0.75, "switch_week": 12}
-        D["used"] = D["best"] = next(d for d in D["sweep"] if (d["m_early"], d["m_late"]) == (0.5, 0.75))
-    elif name == "no_history":
-        r["faab_pace"]["history"] = []
-    with tempfile.TemporaryDirectory() as d:
-        with open(report.render(r, os.path.join(d, "sheet.html"))) as f:
-            return {"r": r, "html": f.read()}
+for (const [name, [raw, me, opts]] of Object.entries(CASES))
+  test(`the sheet for ${name}`, async () => {
+    const lg = new League(raw(), me, opts), r = await runAll(lg, new InlinePool(), { k: 160 }), html = render(r), page = text(html);
+    assert.doesNotMatch(html, /undefined|NaN|[Ii]nf\b|Infinity|\[object Object\]|null/);
+    assert.equal(render(JSON.parse(JSON.stringify(r))), html, "a saved run renders the same");
 
-names = ["base", "prior", "pending", "peek", "no_live", "live_in_progress", "no_used", "me_first", "me_last", "no_history",
-         "no_faab", "priced_out", "budget_1000", "switched_policy"]
-print(json.dumps({"css": report.CSS, "variants": {n: variant(n) for n in names}}))
-`;
+    // titles: plain, and known to the page's rail; a line under one only for a count, a unit or a time
+    const heads = [...html.matchAll(/<h2>([^<]*)(?:<small>(.*?)<\/small>)?<\/h2>/g)].map((m) => [m[1].trim(), m[2]]), ids = heads.map(([t]) => RULES.find(([re]) => re.test(t))?.[1]);
+    assert.equal(heads.length, (html.match(/<h2/g) || []).length);
+    heads.forEach(([t, line], i) => {
+      assert.ok(ids[i], `no entry in the rail for "${t}"`);
+      assert.doesNotMatch(t, /·|—|^\d/, t);
+      if (line !== undefined) assert.match(line, /\d/, `the line under "${t}" gives no number: ${line}`);
+    });
+    for (const m of html.matchAll(/<h3>([^<]*)<\/h3>/g)) assert.doesNotMatch(m[1], /^\d|·/, m[1]);
+    for (const [re, id] of RULES) if (id !== "live" || r.live) assert.ok(id === "auction" ? !r.scenarios.some((s) => s.claims) || ids.includes(id) : ids.includes(id), `the rail has ${re}, the sheet doesn't`);
+    assert.doesNotMatch(page, /[Ff]rozen|if free|walk away|How hard to bid|median manager|sweep/);
 
-// Python's json writes NaN/Infinity bare; JSON.parse needs them quoted, then a reviver turns them back.
-function parsePyJson(text) {
-  const quoted = text.replace(/([:,[]\s*)(NaN|-?Infinity)(?=\s*[,\]}])/g, '$1"__$2__"');
-  const special = { __NaN__: NaN, __Infinity__: Infinity, "__-Infinity__": -Infinity };
-  return JSON.parse(quoted, (k, v) => (typeof v === "string" && v in special ? special[v] : v));
-}
+    // the calls: each links to a section, and says what the results say
+    const calls = [...html.matchAll(/<span class="k">([^<]*)<\/span><span class="v">(.*?)<\/span><\/div><\/li>/g)].map((m) => [m[1], text(m[2])]);
+    for (const [k] of calls) assert.ok(k === "Auction" || ids.includes(LINKS.get(k)), `call "${k}" has no section behind it`);
+    const auctions = calls.filter(([k]) => k === "Auction").map(([, v]) => v), claimed = r.scenarios.filter((s) => s.claims).slice(0, 3);
+    assert.equal(auctions.length, claimed.length);
+    claimed.forEach((sc, i) => {
+      assert.match(auctions[i], sc.known ? /was chopped/ : /^If .+ is chopped/);
+      if (!sc.claims.bids.length) return assert.match(auctions[i], /no claims/);
+      for (const b of sc.claims.bids) assert.ok(auctions[i].includes(`${short(b.player)} $${b.bid}`), `${b.player} at $${b.bid} in: ${auctions[i]}`);
+      assert.ok(auctions[i].includes(`Together ${pp(sc.claims.gain)}`));
+      for (const d of sc.claims.drops) assert.ok(auctions[i].includes(short(d.player)));
+    });
+    if (r.moves.length) assert.ok(calls.find(([k]) => k === "Free agents")[1].includes(r.moves[0].gain < 0.0005 ? "none of the ones tried" : pp(r.moves[0].gain)));
+    const mine = r.standings.find((s) => s.me);
+    assert.ok(calls.find(([k]) => k === "This week")[1].includes(`Chop risk ${pct(mine.p_chop_now)}`));
+    for (const m of r.moves) assert.ok(page.includes(m.player));
+    assert.match(html, /<h1>[^<]+<\/h1>\s*<div class="sub">/, "the title comes first");
+  });
 
-let cached;
-const pyRenders = () => (cached ??= parsePyJson(execFileSync(PY, ["-c", VARIANTS, GDIR, RESULTS], { maxBuffer: 256 << 20 }).toString()));
-
-/** Compare line by line so a mismatch reports one line, not two whole pages. */
-function assertSameHtml(js, py, name) {
-  const a = js.split("\n"), b = py.split("\n");
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    if (a[i] !== b[i]) {
-      let c = 0;
-      while (a[i]?.[c] === b[i]?.[c]) c++;
-      const at = (s) => (s ?? "<missing>").slice(Math.max(0, c - 80), c + 80);
-      assert.fail(`${name}: line ${i + 1} differs at column ${c + 1}\n  js: ${at(a[i])}\n  py: ${at(b[i])}`);
-    }
-  }
-}
-
-test("report.js renders the same HTML as report.py", (t) => {
-  if (!READY) return t.skip("needs guillotine/out/results.json and guillotine/.venv");
-  const out = pyRenders();
-  for (const [name, { r, html }] of Object.entries(out.variants)) {
-    assertSameHtml(render(r, { css: out.css }), html, name);
-  }
-});
-
-test("prior and pending variants actually exercise their branches", (t) => {
-  if (!READY) return t.skip("needs guillotine/out/results.json and guillotine/.venv");
-  const v = pyRenders().variants;
-  assert.ok(Number.isNaN(v.prior.r.bid_model.size.r2));
-  assert.match(v.prior.html, /too few to fit/);
-  assert.doesNotMatch(v.prior.html, /R² =/);
-  assert.notEqual(v.pending.html.includes("auction pending for"), v.base.html.includes("auction pending for"));
-  assert.match(v.peek.html, /peek: assumes .+ is chopped in week \d+/);
-  assert.match(v.peek.html, /Auction: if .+ is chopped <small>97\.3% likely in week \d+, assumed chopped/);
-  assert.match(v.peek.html, /If .+ is chopped \(97%\)/);
-});
-
-test("without css the <style> element is left out (the page uses sheet.css)", (t) => {
-  if (!READY) return t.skip("needs guillotine/out/results.json and guillotine/.venv");
-  const html = render(parsePyJson(readFileSync(RESULTS, "utf8")));
-  assert.doesNotMatch(html, /<style>/);
-  assert.match(html, /<div class="wrap">/);
+test("without css the <style> element is left out (the page uses sheet.css)", async () => {
+  const r = await runAll(new League(syntheticRaw(), 5), new InlinePool(), { k: 160 });
+  assert.doesNotMatch(render(r), /<style>/);
+  assert.match(render(r, { css: "b{}" }), /<style>b\{\}<\/style>/);
 });

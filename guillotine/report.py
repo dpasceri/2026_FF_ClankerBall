@@ -286,7 +286,7 @@ def render(r, path=None):
     others = [x for x in pw if not x["me"]][:2]
     if me_rank == 1:
         lead = (f"<b>You.</b> {pct(me_pw['p_win'], 0)} to win the league if everyone, you included, keeps bidding the way they have; "
-                f"next are {esc(others[0]['owner'])} ({pct(others[0]['p_win'], 0)}) and {esc(others[1]['owner'])} ({pct(others[1]['p_win'], 0)}).")
+                f"next {'is' if len(others) == 1 else 'are'} " + " and ".join(f"{esc(x['owner'])} ({pct(x['p_win'], 0)})" for x in others) + ".")
     else:
         lead = (f"<b>{esc(pw[0]['owner'])}</b> ({pct(pw[0]['p_win'], 0)} to win if everyone keeps bidding the way they have). "
                 f"You're #{me_rank} at {pct(me_pw['p_win'], 0)}.")
@@ -527,11 +527,12 @@ def render(r, path=None):
                   f"Log-loss {bt['logloss_model']:.3f} vs {bt['logloss_uniform']:.3f} for uniform. Chops are noisy; this is an edge, not a crystal ball.")
     sz, pa = bmr["size"], bmr["participation"]
     if bmr.get("prior"):
-        fit_src = (f"This league has only {bmr['n_bids']} bids so far, too few to fit, so these are a prior fit on another "
-                   "league's bids, with budgets scaled to this league's FAAB and no per-manager effects.")
+        fit_src = (f"This league has only {bmr['n_bids']} bids so far, too few to fit alone, so these lean on two seasons of another "
+                   "league's bids, with budgets scaled to this league's FAAB.")
         r2_txt = ""
     else:
-        fit_src = "Fit on every bid this league has placed, winners and losers, with each manager's budget at the time."
+        fit_src = ("Fit on every bid this league has placed on chopped players, winners and losers, with every team's roster and budget "
+                   "at the time, plus 50 bids' worth of another league's two seasons.")
         r2_txt = f" R² = {sz['r2']}."
     gen = dt.datetime.fromtimestamp(r["generated_at"]).strftime("%a %b %-d, %-I:%M %p")
     fet = dt.datetime.fromtimestamp(r["fetched_at"]).strftime("%a %b %-d, %-I:%M %p")
@@ -658,21 +659,24 @@ S_team  = Σ_slots score(starter, or first available bench sub)</div>
 u_i     = Φ( a_pos · F_team + √(1 − a_pos²) · ε_i )
 F_team  = √g · G_game + √(1 − g) · T_team
 a = QB {cop['loadings']['QB']}, RB {cop['loadings']['RB']}, WR {cop['loadings']['WR']}, TE {cop['loadings']['TE']}     g = {cop['game_share']}</div>
-  <p>Measured residual correlations: QB–WR {cop['same_team_corr'].get('QB-WR')}, QB–TE {cop['same_team_corr'].get('QB-TE')}, RB–RB {cop['same_team_corr'].get('RB-RB')} (committees cannibalize), opposing QBs {cop['opp_team_corr'].get('QB-QB')} (shootouts). Future weeks add a random-walk drift in each player's level (sd 0.10 per week, log scale) and a 2% weekly chance of a multi-week injury (mean 3 weeks).</p>
+  <p>Measured residual correlations: QB–WR {cop['same_team_corr'].get('QB-WR')}, QB–TE {cop['same_team_corr'].get('QB-TE')}, RB–RB {cop['same_team_corr'].get('RB-RB')} (committees cannibalize), opposing QBs {cop['opp_team_corr'].get('QB-QB')} (shootouts). Future weeks add a random-walk drift in each player's level (sd 0.10 per week, log scale) and a 6.4% weekly chance of a new absence (QB 8.6%): one in eight lasts the season (QB one in five), the rest two weeks on average (QB a week and a half).</p>
 </div></section>
 
 <section class="box"><h2>The math: bids</h2><div class="inner math">
   <h3>3 · Rivals' bids</h3>
   <div class="eq">gain_ji = mean over the next 4 wks of
           max(0, proj_iw − weakest starter i could replace on team j)
-P(j bids)      = logistic({pa['a0']} + {pa['a_log1p_gain']}·ln(1+gain) {pa['a_log_budget']:+}·ln(budget) + v_j)
-ln(bid | bids) = {sz['b0']} + {sz['b_gain']}·gain + {sz['b_log_budget']}·ln(budget) + {sz['b_leg']}·week + u_j + e
+rank_i         = i's place in the chopped roster by average gain
+cap_j          = min(j's FAAB, richest other team's FAAB + $1)
+P(j bids)      = logistic({pa['a0']} + {pa['a_log1p_gain']}·ln(1+gain) {pa['a_log_rank']:+}·ln(rank) + v_j)
+ln(bid | bids) = {sz['b0']} + {sz['b_gain']}·gain + {sz['b_log_cap']}·ln(cap_j) {sz['b_log_rank']:+}·ln(rank) + u_j + e
+                 never above cap_j
                  sd(e) = {sz['sigma']}</div>
-  <p>{fit_src} Each extra lineup point a week raises a typical bid by about {100 * (2.71828 ** sz['b_gain'] - 1):.0f}%, and bids rise about {100 * (2.71828 ** sz['b_leg'] - 1):.0f}% per week as the season goes on.{r2_txt}</p>
+  <p>{fit_src} Each extra lineup point a week raises a typical bid by about {100 * (2.71828 ** sz['b_gain'] - 1):.0f}%, and the best player on the roster draws about {2 ** -sz['b_log_rank']:.1f}× what the second best does. Everyone can see what the others have left, so nobody bids more than it takes to beat the richest of them.{r2_txt}</p>
   <h3>4 · Your bid</h3>
   <p>Sleeper FAAB is a sealed first-price auction: highest bid wins and pays its own bid. If F(b) is the chance your bid beats every rival and V is what the player adds to your win chance, the textbook answer is the bid that maximizes F(b) · (V − λb), where λ is what a dollar is worth to you later. Here λ isn't constant (the money curve bends), and V depends on what you'd buy later instead. So the sheet doesn't use the formula directly. It plays the whole rest of the season with every candidate bid and picks the one with the highest P(win league):</p>
   <div class="eq">b* = argmax_b  P(win league | bid b on player i,
-                then your best policy in every later auction)</div>
+                then the same bidding style in every later auction)</div>
 </div></section>
 
 <section class="box"><h2>The math: checks</h2><div class="inner math">

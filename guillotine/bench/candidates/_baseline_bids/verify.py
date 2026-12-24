@@ -23,7 +23,7 @@ from bench.harness import data as D
 from bench.harness.tracks import bids as B
 
 import numpy as np
-from auction import BidModel, top_rival_bids
+from bench.harness.auction_oct import BidModel, top_rival_bids
 
 from .bidmodel import BidModelRefit
 

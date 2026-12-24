@@ -1,7 +1,7 @@
-// The cheat sheet: a port of guillotine/report.py's render(). Given the same results object it returns the same
-// HTML string (test/report.test.js diffs the two). Python formatting quirks live in pyfmt.js.
+// The cheat sheet: the results object (run.js) as one HTML string. Number formats follow Python's (pyfmt.js), from when a
+// Python script rendered it.
 import {
-  esc, fmtComma, fmtE, fmtFixed, fmtG, fmtPct, maxBy, minBy, pyFloat, pyFloatSigned, pyRound, pySum,
+  esc, fmtComma, fmtE, fmtFixed, fmtG, fmtPct, minBy, pyFloat, pyFloatSigned, pyRound, pySum,
   sortedBy, strftime, truthy,
 } from "./pyfmt.js";
 
@@ -120,31 +120,11 @@ function lineChart(series, xlab, ylab, xDom, yDom, {
   return o.join("");
 }
 
-/** Survival sparkline. (report.py builds standings rows with it but never places them on the page.) */
-export function spark(vals, me, W = 120, H = 26) {
-  const x = (i) => 2 + i / Math.max(vals.length - 1, 1) * (W - 4);
-  const y = (v) => 2 + (1 - v) * (H - 4);
-  const d = vals.map((v, i) => `${i === 0 ? "M" : "L"}${f1(x(i))},${f1(y(v))}`).join(" ");
-  const c = truthy(me) ? "var(--you)" : "var(--muted)";
-  return `<svg viewBox="0 0 ${W} ${H}" style="width:${W}px" aria-hidden="true"><line x1="2" x2="${W - 2}" y1="${H - 2}" y2="${H - 2}" stroke="var(--grid)"/>`
-    + `<path d="${d}" fill="none" stroke="${c}" stroke-width="2" stroke-linejoin="round"/></svg>`;
-}
-
-function heatCell(v, lo, hi) {
-  const steps = ["--h5", "--h4", "--h3", "--h2", "--h1"];
-  const k = hi <= lo ? 0 : Math.min(4, Math.trunc((v - lo) / (hi - lo + 1e-12) * 5));
-  const ink = k < 2 ? "var(--ink)" : "var(--sheet)";
-  return `background:var(${steps[k]});color:${ink}`;
-}
-
-const s_ = (n) => (n === 1 ? "" : "s");
-// The pieces of report.py that use `" class=\'me\'"` (single quotes) vs `' class="me"'` (double quotes).
 const meSq = (on) => (truthy(on) ? " class='me'" : "");
 const arrEq = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
 // ------------------------------------------------------------------ page
-/** The cheat sheet HTML. Pass `css` (report.py's CSS) to inline it in a <style> as report.py does; without it the
- *  page relies on sheet.css and the <style> line is left out. */
+/** The cheat sheet HTML. Pass `css` to inline it in a <style>; without it the page relies on sheet.css. */
 export function render(r, { css } = {}) {
   const me = r.me;
   const st = r.standings;
@@ -153,18 +133,11 @@ export function render(r, { css } = {}) {
   const safeRank = byChop.map((s) => s.owner).indexOf(me) + 1;
   const wk = r.week;
   const lab = r.labels;
-  const D = r.dynamic;
-  const bud = sortedBy(D.budgets, (d) => d.budget);
-  const budS = sortedBy(D.budgets_stress, (d) => d.budget);
-  const topB = maxBy(bud, (d) => d.budget);
-  const best = D.best;
-  const used = "used" in D ? D.used : best;
-  const worstAggr = minBy(D.sweep.filter((d) => d.m_early >= 1.5), (d) => d.p_win) ?? null;
+  const bud = sortedBy(r.budgets, (d) => d.budget);
   const lus = r.lineups;
   const cur = lus.find((l) => truthy(l.is_current)) ?? null;
   const bestLu = lus[0];
   const bestNoFa = lus.find((l) => !truthy(l.uses_fa)) ?? null;
-  const fa = r.free_agents.filter((f) => f.d_win > 0.002);
   const scen = r.scenarios;
   const sims = r.sims;
 
@@ -180,11 +153,12 @@ export function render(r, { css } = {}) {
   const last = hist.length ? hist[hist.length - 1] : null;
   const burnedTot = pySum(hist.map((h) => h.burned));
   const diedFull = hist.filter((h) => h.burned >= B0).length;
-  const spentHist = hist.map((h) => h.spent);
-  const nLeftAuctions = pace.n_auctions - hist.length;
+  const waiting = truthy(r.pending) && !truthy(r.pending.assumed) ? 1 : 0; // the last chop is in the history, its auction hasn't run
+  const spentHist = hist.slice(0, hist.length - waiting).map((h) => h.spent);
+  const nLeftAuctions = pace.n_auctions - hist.length + waiting;
   const iNext = truthy(r.pending) ? 0 : 1; // forecast index of the next waiver run
   const nxt = fc.top_price[iNext];
-  const later = fc.top_price[Math.min(iNext + 3, fc.top_price.length - 1)];
+  const ahead = Math.min(3, r.weeks.length - 1 - iNext), later = fc.top_price[iNext + ahead]; // (no waiver run after the last week)
 
   // ---- the calls
   const calls = [];
@@ -192,28 +166,33 @@ export function render(r, { css } = {}) {
   let lead;
   if (meRank === 1) {
     lead = `<b>You.</b> ${pct(mePw.p_win, 0)} to win the league if everyone, you included, keeps bidding the way they have; `
-      + `next are ${esc(others[0].owner)} (${pct(others[0].p_win, 0)}) and ${esc(others[1].owner)} (${pct(others[1].p_win, 0)}).`;
+      + `next ${others.length === 1 ? "is" : "are"} ${others.map((x) => `${esc(x.owner)} (${pct(x.p_win, 0)})`).join(" and ")}.`;
   } else {
     lead = `<b>${esc(pw[0].owner)}</b> (${pct(pw[0].p_win, 0)} to win if everyone keeps bidding the way they have). `
       + `You're #${meRank} at ${pct(mePw.p_win, 0)}.`;
   }
-  calls.push(["Best shape", lead + ` Bid the recommended way and you're at <b>${pct(mePw.p_win_policy, 0)}</b>.`]);
+  calls.push(["Best shape", lead + ` Bid the recommended way and the sims have you at <b>${pct(mePw.p_win_policy, 0)}</b>.`]);
   calls.push(["This week", `Chop risk <b>${pct(mine.p_chop_now)}</b>, #${safeRank} safest of ${st.length}. `
     + `The score to beat (lowest rival) has a median of <b>${fmtG(r.chop_line["0.5"])}</b> `
     + `(9 weeks in 10 under ${fmtG(r.chop_line["0.9"])}). Your median is <b>${fmtG(r.my_score["0.5"])}</b>.`]);
+  if (!lus.length) calls.push(["Lineup", `You can't fill every starting spot this week from your roster. Start a free agent or put in a claim for the spot that's open.`]);
+  const hole = r.can_fill === false ? "You can't fill every starting spot this week from your roster. " : "";
+  if (hole && lus.length && !cur) calls.push(["Lineup", `${hole}Start a free agent or put in a claim for the spot that's open.`]);
   if (cur && bestNoFa) {
     let txt;
     if (arrEq(cur.players, bestNoFa.players) || Math.abs(cur.p_chop - bestNoFa.p_chop) < 0.002) {
-      txt = `Your current lineup is already the safest of the ${r.n_lineups} legal lineups from your roster (${pct(cur.p_chop)} chop).`;
+      txt = hole ? `${hole}Your current lineup is the safest you have (${pct(cur.p_chop)} chop).`
+        : `Your current lineup is already the safest of the ${r.n_lineups} legal lineups from your roster (${pct(cur.p_chop)} chop).`;
     } else {
       const ins = bestNoFa.players.filter((p) => !cur.players.includes(p)).map((p) => short(lab[p]));
       const outs = cur.players.filter((p) => !bestNoFa.players.includes(p)).map((p) => short(lab[p]));
-      txt = `Start <b>${ins.join(", ")}</b> over ${outs.join(", ")}: chop risk ${pct(cur.p_chop)} → <b>${pct(bestNoFa.p_chop)}</b>.`;
+      txt = `${hole}Start <b>${ins.join(", ")}</b>${outs.length ? ` over ${outs.join(", ")}` : ""}: chop risk ${pct(cur.p_chop)} → <b>${pct(bestNoFa.p_chop)}</b>.`;
     }
     if (truthy(bestLu.uses_fa) && bestLu.p_chop < bestNoFa.p_chop - 0.002) {
-      const ins = bestLu.players.filter((p) => !bestNoFa.players.includes(p)).map((p) => short(lab[p]));
+      // (with him in, the rest of the best lineup can change too)
+      const ins = bestLu.players.filter((p) => !bestNoFa.players.includes(p) && !bestLu.uses_fa.includes(p)).map((p) => short(lab[p]));
       const outs = bestNoFa.players.filter((p) => !bestLu.players.includes(p)).map((p) => short(lab[p]));
-      txt += ` Adding <b>${ins.join(", ")}</b> and starting him over ${outs.join(", ")} gets it to <b>${pct(bestLu.p_chop)}</b>.`;
+      txt += ` Adding <b>${short(lab[bestLu.uses_fa[0]])}</b> and starting ${["him", ...ins].join(ins.length > 1 ? ", " : " and ")}${outs.length ? ` over ${outs.join(", ")}` : ""} gets it to <b>${pct(bestLu.p_chop)}</b>.`;
     }
     const day = new Map(r.roster.map((p) => [p.pid, p.day]));
     const lockedNow = (truthy(r.live) ? r.live : {}).locked ?? [];
@@ -223,68 +202,32 @@ export function render(r, { css } = {}) {
     }
     calls.push(["Lineup", txt]);
   }
-  if (fa.length) {
-    const fa0 = fa[0];
-    let extra = truthy(r.open_spots)
-      ? ` You have ${r.open_spots} open roster spot${s_(r.open_spots)}, so no drop needed.`
-      : " You'll need to drop your weakest bench player.";
-    const have = r.roster.filter((p) => p.pos === fa0.pos && !truthy(p.ir));
-    if (fa0.pos === "QB" && have.length) {
-      extra += ` He's injury cover for ${esc(short(have[0].player))}. The sim keeps rosters frozen and can't grab a replacement after an injury`
-        + " the way you can, so read that number as an upper bound.";
-    }
-    calls.push(["Free pickup", `Add <b>${esc(fa0.player)}</b> now. He costs $0 (waivers have cleared) and adds <b>${pp(fa0.d_win)}</b> to your chance to win the league.${extra}`]);
+  const m0 = r.moves[0];
+  if (m0) {
+    const sure = m0.gain >= 0.002 && (m0.se === null || m0.gain > 2 * m0.se);
+    calls.push(["Free agents", sure ? `Add <b>${esc(m0.player)}</b>${m0.drop_player ? ` and drop ${esc(short(m0.drop_player))}` : ", no drop needed"}: <b>${pp(m0.gain)}</b> to win the league, later auctions included.`
+      : `No add is worth a roster move now: ${m0.gain < 0.0005 ? "none of the ones tried raises your win chance" : `the best, ${esc(short(m0.player))}, moves your win chance by ${pp(m0.gain)}`}. Pick one up the week you have a hole.`]);
   }
-  const when = used.m_early === used.m_late ? "all season" : `before week 12, ${fmtG(used.m_late)}× after`;
-  let money = `Bid about <b>${fmtG(used.m_early)}×</b> what a typical manager in this league would bid for the same lineup gain, ${when}.`;
-  const dflt = D.default || {};
-  const d0 = D.sweep.find((d) => d.m_early === dflt.m_early && d.m_late === dflt.m_late);
-  if (d0 && (d0.m_early !== used.m_early || d0.m_late !== used.m_late))
-    money += ` That's not the usual ${fmtG(d0.m_early)}×: in this league's sims it clearly wins more often `
-      + `(${pct(used.p_win)} vs ${pct(d0.p_win)} to win the league).`;
-  if (worstAggr && used.p_win - worstAggr.p_win >= 0.005) {
-    money += ` Bidding 1.5× early drops your win chance by up to ${f0(100 * (used.p_win - worstAggr.p_win))} pts.`;
-  }
-  const tb = topB.budget;
-  const marks = sortedBy(bud, (d) => -d.budget).filter((d) => [tb, tb - usd(40), tb - usd(80), tb - usd(120)].includes(d.budget));
-  const segs = marks.slice(1).map((b, i) => {
-    const a = marks[i];
-    return `$${a.budget}→$${b.budget} left costs <b>${f1(100 * (a.p_win - b.p_win))} pts</b>`;
-  });
-  if (segs.length) money += " Spending gets more expensive the lower you go: " + segs.join("; ") + " of win chance.";
-  calls.push(["Money", money]);
-  if (last) {
-    const gap = last.linear_left - last.left;
+  if (last && nLeftAuctions > 0) {
+    const even = last.linear_left + (waiting * last.alive * B0) / pace.n_auctions, gap = even - last.left; // even pace after the auctions run so far
     calls.push(["League pace",
       `${gap > 0 ? "Ahead of" : "Behind"} the expected burn: the ${last.alive} alive teams hold <b>$${fmtComma(last.left)}</b>, `
-      + `$${fmtFixed(Math.abs(gap), 0, { comma: true })} (${fmtPct(Math.abs(gap) / last.linear_left, 0)}) ${gap > 0 ? "below" : "above"} an even-spending pace. `
+      + `$${fmtFixed(Math.abs(gap), 0, { comma: true })} (${fmtPct(Math.abs(gap) / even, 0)}) ${gap > 0 ? "below" : "above"} an even-spending pace. `
       + `Chopped teams took <b>$${fmtComma(burnedTot)}</b> out unspent (${diedFull} of ${hist.length} with their full budget). `
-      + `$${fmtComma(pace.left_now)} over ${nLeftAuctions} auctions is $${f0(pace.left_now / Math.max(nLeftAuctions, 1))} each vs `
-      + `$${f0(pySum(spentHist) / spentHist.length)} spent per auction so far, so prices fall: forecast top price `
-      + `<b>$${f0(nxt)}</b> at the next run, about $${f0(later)} three runs later.`]);
+      + `$${fmtComma(pace.left_now)} over ${nLeftAuctions} auction${nLeftAuctions === 1 ? "" : "s"} is $${f0(pace.left_now / nLeftAuctions)} each`
+      + `${spentHist.length ? ` vs $${f0(pySum(spentHist) / spentHist.length)} spent per auction so far` : ""}. Forecast top price: `
+      + `<b>$${f0(nxt)}</b> at the next run${ahead > 0 ? `, about $${f0(later)} ${["one run", "two runs", "three runs"][ahead - 1]} later` : ""}.`]);
   }
-  for (const sc of scen.slice(0, 3)) {
-    const rows = sc.players.filter((p) => truthy(p.bid));
-    if (!rows.length) continue;
-    const p0 = maxBy(rows, (p) => p.bid.best_p_win - p.bid.p_win_if_zero);
-    const b = p0.bid;
-    const lift = b.best_p_win - b.p_win_if_zero;
-    const head = truthy(sc.known) ? `${sc.owner} was chopped` : `If ${sc.owner} is chopped (${pct(sc.p_chop, 0)})`;
-    if (b.best_bid > 0 && lift >= 0.005) {
-      calls.push(["Auction", `${head}: bid <b>$${b.best_bid}</b> on <b>${esc(short(p0.player))}</b> and walk away above $${b.walk_away} `
-        + `(+${f1(100 * lift)} pts vs skipping). Rivals' top bid on him: median $${f0(p0.rival_top["0.5"])}, 90th pct $${f0(p0.rival_top["0.9"])}.`]);
-    } else {
-      const big = maxBy(sc.players, (p) => p.d_win_static);
-      if (r.faab_me < usd(10))
-        calls.push(["Auction", `${head}: with $${r.faab_me} FAAB you can't outbid anyone, so put in $0 claims and hope players clear. `
-          + `${esc(short(big.player))} would add ${pp(big.d_win_static)} if he got through.`]);
-      else if (big.d_win_static >= 0.01)
-        calls.push(["Auction", `${head}: rivals price these players out. ${esc(short(big.player))} would add ${pp(big.d_win_static)} `
-          + `if free, but no bid beats skipping by even half a point once you pay what it takes. $0–${usd(10)} flyers only.`]);
-      else
-        calls.push(["Auction", `${head}: nobody there is worth real money. $0–${usd(10)} flyers only: no bid on `
-          + `${esc(short(big.player))} beats skipping by even half a point, because your lineup barely improves.`]);
+  const minBid = usd(5); // claims under this are listed after the ones that matter
+  for (const sc of scen.filter((x) => x.claims).slice(0, 3)) {
+    const c = sc.claims, head = truthy(sc.known) ? `${esc(sc.owner)} was chopped` : `If ${esc(sc.owner)} is chopped (${pct(sc.p_chop, 0)})`;
+    if (!c.bids.length) {
+      calls.push(["Auction", `${head}: no claims. ${r.faab_me ? "Nobody there is worth your FAAB" : "You have no FAAB left"}; pick up whoever helps for $0 if he's left.`]);
+      continue;
     }
+    const list = c.bids.map((b) => (b.bid >= minBid ? `<b>${esc(short(b.player))} $${b.bid}</b>` : `${esc(short(b.player))} $${b.bid}`)).join(", ");
+    calls.push(["Auction", `${head}: claim ${list}. ${c.se !== null && c.gain < 2 * c.se ? "That's about as good as no claims at all" : `Together ${pp(c.gain)} to win the league over no claims`}. You'd spend $${f0(c.spend)} of your $${r.faab_me} on average.`
+      + `${c.drops.length ? ` Drop, in this order as claims go through: ${c.drops.map((d) => esc(short(d.player))).join(", ")}.` : ""}`]);
   }
   const callHtml = calls.map(([k, v]) => `<li><div><span class="k">${esc(k)}</span><span class="v">${v}</span></div></li>`).join("");
 
@@ -317,7 +260,7 @@ export function render(r, { css } = {}) {
     const liveRows = lv.teams.map((t) => `<tr${meSq(t.me)}><td>${esc(t.owner)}</td><td class="num r">${f1(t.pts)}</td>`
       + `<td class="num r">${t.left}</td><td class="num r">${pct(t.p_chop)}</td></tr>`).join("");
     liveBox = `<section class="box"><h2>Week ${wk} so far <small>scores as of ${asOf}</small></h2><div class="inner">`
-      + `<p class="note">${n.post} of ${pySum(Object.values(n))} games final, ${n.in} in progress${prog}. Every sim below starts from these scores: `
+      + `<p class="note">${n.post} of ${pySum(Object.values(n))} games final, ${n.in} in progress${prog}. Everything below starts from these scores: `
       + "finished players keep their points, players in a live game add the unplayed share of a full-game draw, and lineups are locked "
       + "the way Sleeper locks them (bold in the lineup table).</p>"
       + '<div class="tbl"><table><thead><tr><th>Team</th><th class="r">Pts so far</th><th class="r">Starters left</th>'
@@ -330,88 +273,35 @@ export function render(r, { css } = {}) {
     + `<td>${esc(p.inj || "")}</td><td>${esc(p.day || "bye")}</td>`
     + p.proj.map((v) => `<td class="num r">${fmtG(v)}</td>`).join("") + "</tr>").join("");
 
-  const faRows = r.free_agents.slice(0, 10).map((f) =>
-    `<tr><td>${esc(f.player)}</td><td class="num r">${fmtG(f.proj_now)}</td><td class="num r">${fmtG(f.ros_avg)}</td>`
-    + `<td class="num r">${pp(f.d_win)}</td><td class="num r">${pp(f.d_survive_now, 2)}</td><td>${esc(f.inj || "")}</td></tr>`).join("");
+  const moveRows = r.moves.map((m) =>
+    `<tr><td>${esc(m.player)}${truthy(m.inj) ? " · " + esc(m.inj) : ""}</td><td>${m.drop_player ? esc(short(m.drop_player)) : "nobody"}</td>`
+    + `<td class="num r">${fmtG(m.proj_now)}</td><td class="num r">${fmtG(m.ros_avg)}</td><td class="num r">${pp(m.gain)}${m.se === null ? "" : ` ± ${f1(100 * m.se)}`}</td></tr>`).join("");
 
   // ---- auction board
-  const auctionNote = '<p class="note"><b>Gain to you</b> is lineup points per week over the next 4 weeks. <b>Win chance if free</b> is the static boost '
-    + "with no future auctions. <b>Bid</b> is the bid that maximized P(win league) in full season-with-auctions sims; rivals bid from "
-    + "their fitted models and your later auctions are played out too. <b>Walk-away</b> is the highest bid that still leaves you better "
-    + "off than skipping him. Hover a player for who else wants him.</p>";
+  const auctionNote = (known) => '<p class="note">Put in all the bids: they are chosen as a set. Each is as high as the player is worth to you against what the money '
+    + "buys in later auctions, and no higher than it takes to beat these rivals. <b>Gain to you</b> is lineup points per week over the next 4 weeks. "
+    + "Players without a bid aren't worth a claim: take them for $0 if they're left. Hover a player for who else wants him."
+    + (known ? "" : " Run the sheet again on Tuesday after the chop, before bids lock: it then has the one roster that is really on waivers.") + "</p>";
   const scenHtml = (sc, first) => {
-    const rows = sc.players.slice(0, 7);
+    const c = sc.claims, get = new Map(c.bids.map((b) => [b.pid, b.p_get])), rows = sc.players.slice(0, Math.max(7, c.bids.length));
     const trs = rows.map((p) => {
-      const b = truthy(p.bid) ? p.bid : null;
-      const rec = b ? `<b>$${b.best_bid}</b> <span class="num" style="color:var(--muted)">(≤ $${b.walk_away})</span>` : "—";
-      const gainLine = b ? `+${f1(100 * (b.best_p_win - b.p_win_if_zero))} pts` : "";
       const rg = p.rival_gains.slice(0, 3).map((g) => `${g.owner} ${fmtG(g.gain)}/wk ($${g.faab})`).join("; ");
       return `<tr><td data-tip="${esc("Top rival gains: " + rg)}" tabindex="0">${esc(p.player)}${truthy(p.inj) ? " · " + esc(p.inj) : ""}</td>`
-        + `<td class="num r">${fmtG(p.gain_me)}</td><td class="num r">${pp(p.d_win_static)}</td>`
-        + `<td class="num r">$${f0(p.rival_top["0.5"])} / $${f0(p.rival_top["0.9"])}</td>`
-        + `<td class="num r">${pct(p.p_no_rival_bid, 0)}</td><td class="num r">${rec}</td><td class="num r">${gainLine}</td></tr>`;
+        + `<td class="num r">${p.bid > 0 ? `<b>$${p.bid}</b>` : "—"}</td><td class="num r">${p.bid > 0 ? pct(get.get(p.pid), 0) : ""}</td>`
+        + `<td class="num r">${fmtG(p.gain_me)}</td><td class="num r">$${f0(p.rival_top["0.5"])} / $${f0(p.rival_top["0.9"])}</td><td class="num r">${pct(p.p_no_rival_bid, 0)}</td></tr>`;
     });
-    const minis = [];
-    for (const p of rows) {
-      if (!truthy(p.bid)) continue;
-      const b = p.bid;
-      const pts = b.grid.map((g) => [g.bid, g.p_win, `Bid $${g.bid} on ${short(p.player)}\nP(win league) ${pct(g.p_win)} ± ${pct(g.se)}`]);
-      const ser = [["You", "var(--you)", pts]];
-      const sb = truthy(p.stress_bid) ? p.stress_bid : null;
-      if (sb) {
-        ser.push(["Rivals bid harder", "var(--rival)", sb.grid.map((g) => [g.bid, g.p_win, `Rivals bid harder · bid $${g.bid}\nP(win league) ${pct(g.p_win)}`])]);
-      }
-      const ys = [...b.grid.map((g) => g.p_win), ...(sb ? sb.grid.map((g) => g.p_win) : [])];
-      const [ylo, yhi] = [Math.max(0, Math.min(...ys) - 0.02), Math.min(1, Math.max(...ys) + 0.03)];
-      const ch = lineChart(ser, "your bid", "P(win league)", [0, Math.max(...b.grid.map((g) => g.bid))], [ylo, yhi], {
-        W: 240, H: 170, xticks: 3,
-        marks: [["h", b.p_win_if_zero, "skip him"], ["pt", b.best_bid, b.best_p_win, `$${b.best_bid}`]],
-      });
-      const leg = sb ? '<div class="legend"><span><i style="background:var(--you)"></i>rivals as fitted</span>'
-        + '<span><i style="background:var(--rival)"></i>rivals bid harder</span></div>' : "";
-      minis.push(`<div class="mini"><h4>${esc(p.player)}</h4><p class="verdict">Best bid <b>$${b.best_bid}</b> `
-        + `(anything $${b.good_range[0]}–$${b.good_range[1]} is within noise) · walk away above <b>$${b.walk_away}</b>`
-        + `${sb ? " · if rivals bid harder: $" + sb.best_bid : ""}</p>${leg}${ch}</div>`);
-    }
-    const head = truthy(sc.known) ? `Auction: ${esc(sc.owner)} was chopped` : `Auction: if ${esc(sc.owner)} is chopped`;
-    const sub = truthy(sc.known) ? `on waivers now · ${fmtComma(sims.grid_paths)} season paths per bid`
-      : truthy(sc.assumed) ? `${pct(sc.p_chop)} likely in week ${wk - 1}, assumed chopped · ${fmtComma(sims.grid_paths)} season paths per bid`
-      : `${pct(sc.p_chop)} likely this week · ${fmtComma(sims.grid_paths)} paths per bid`;
-    return `<section class="box"><h2>${head} <small>${sub}</small></h2><div class="inner">${first ? auctionNote : ""}`
-      + '<div class="tbl"><table><thead><tr><th>Player</th><th class="r">Gain to you /wk</th>'
-      + '<th class="r">Win chance if free</th><th class="r">Top rival bid med / p90</th><th class="r">No rival bids</th>'
-      + `<th class="r">Bid (walk-away)</th><th class="r">vs skipping</th></tr></thead><tbody>${trs.join("")}</tbody></table></div>`
-      + (minis.length ? `<div class="minis">${minis.join("")}</div>` : "") + "</div></section>";
+    const likely = truthy(sc.known) ? "" : truthy(sc.assumed) ? `${pct(sc.p_chop)} likely in week ${wk - 1}, assumed chopped · ` : `${pct(sc.p_chop)} likely this week · `;
+    const head = `Auction: ${truthy(sc.known) ? "" : "if "}${esc(sc.owner)} ${truthy(sc.known) ? "was" : "is"} chopped`;
+    return `<section class="box"><h2>${head} <small>${likely}${fmtComma(sims.claims)} seasons</small></h2><div class="inner">${first ? auctionNote(truthy(sc.known)) : ""}`
+      + '<div class="tbl"><table><thead><tr><th>Player</th><th class="r">Bid</th><th class="r">You get him</th><th class="r">Gain to you /wk</th>'
+      + `<th class="r">Top rival bid med / p90</th><th class="r">No rival bids</th></tr></thead><tbody>${trs.join("")}</tbody></table></div></div></section>`;
   };
-  const scenBlocks = scen.slice(0, 5).map((sc, i) => scenHtml(sc, i === 0)).join("\n");
+  const scenBlocks = scen.filter((sc) => sc.claims).map((sc, i) => scenHtml(sc, i === 0)).join("\n");
 
-  // ---- money charts
+  // ---- money chart
   const bmax = Math.max(...bud.map((d) => d.budget));
-  const pts1 = bud.map((d) => [d.budget, d.p_win, `$${d.budget} left · rivals as fitted\nP(win league) ${pct(d.p_win)} ± ${pct(d.se)}`]);
-  const pts2 = budS.map((d) => [d.budget, d.p_win, `$${d.budget} left · rivals bid harder\nP(win league) ${pct(d.p_win)}`]);
-  const ysAll = [...bud, ...budS].map((d) => d.p_win);
-  const moneyChart = lineChart([["rivals as fitted", "var(--you)", pts1], ["rivals bid harder", "var(--rival)", pts2]],
-    "FAAB you start the auctions with", "P(win league)", [0, bmax], [0, Math.min(1, Math.max(...ysAll) + 0.05)], { W: 560, H: 260 });
-  const ms = [...new Set(D.sweep.map((d) => d.m_early))].sort((a, b) => a - b);
-  const ml = [...new Set(D.sweep.map((d) => d.m_late))].sort((a, b) => a - b);
-  const vals = D.sweep.map((d) => d.p_win);
-  const [loV, hiV] = [Math.min(...vals), Math.max(...vals)];
-  const heat = ["<table class='heat'><thead><tr><th>Weeks before 12 ↓ / after →</th>" + ml.map((b) => `<th class='r'>${fmtG(b)}×</th>`).join("") + "</tr></thead><tbody>"];
-  for (const a of ms) {
-    heat.push(`<tr><th>${fmtG(a)}×</th>`);
-    for (const b of ml) {
-      const d = D.sweep.find((d) => d.m_early === a && d.m_late === b);
-      const ring = a === used.m_early && b === used.m_late ? ";outline:2px solid var(--you);outline-offset:-2px" : "";
-      const tip = `Bid ${fmtG(a)}× typical before week 12, ${fmtG(b)}× after\nP(win league) ${pct(d.p_win)} ± ${pct(d.se)}\nAvg spent $${f0(d.avg_spent)}`;
-      heat.push(`<td style="${heatCell(d.p_win, loV, hiV)}${ring}" data-tip="${esc(tip)}" tabindex="0">${pct(d.p_win, 1)}</td>`);
-    }
-    heat.push("</tr>");
-  }
-  heat.push("</tbody></table>");
-  const topTxt = best === used || (best.m_early === used.m_early && best.m_late === used.m_late)
-    ? "It is also the top cell this run."
-    : `The top cell this run (${fmtG(best.m_early)}× / ${fmtG(best.m_late)}×, ${pct(best.p_win)}) is within noise of it: `
-      + "on fresh simulations these cells reshuffle, and 0.75× all season held up best.";
+  const moneyChart = lineChart([["you", "var(--you)", bud.map((d) => [d.budget, d.p_win, `$${d.budget} left\nP(win league) ${pct(d.p_win)} ± ${pct(d.se)}`])]],
+    "FAAB you start the auctions with", "P(win league)", [0, Math.max(bmax, 1)], [0, Math.min(1, Math.max(...bud.map((d) => d.p_win)) + 0.05)], { W: 560, H: 260 });
 
   // ---- rivals
   const bmr = r.bid_model;
@@ -442,11 +332,12 @@ export function render(r, { css } = {}) {
   const [sz, pa] = [bmr.size, bmr.participation];
   let fitSrc, r2Txt;
   if (truthy(bmr.prior)) {
-    fitSrc = `This league has only ${bmr.n_bids} bids so far, too few to fit, so these are a prior fit on another `
-      + "league's bids, with budgets scaled to this league's FAAB and no per-manager effects.";
+    fitSrc = `This league has only ${bmr.n_bids} bids so far, too few to fit alone, so these lean on two seasons of another `
+      + "league's bids, with budgets scaled to this league's FAAB.";
     r2Txt = "";
   } else {
-    fitSrc = "Fit on every bid this league has placed, winners and losers, with each manager's budget at the time.";
+    fitSrc = "Fit on every bid this league has placed on chopped players, winners and losers, with every team's roster and budget "
+      + "at the time, plus 50 bids' worth of another league's two seasons.";
     r2Txt = ` R² = ${pyFloat(sz.r2)}.`;
   }
   const gen = strftime(r.generated_at, "%a %b %-d, %-I:%M %p");
@@ -462,15 +353,13 @@ export function render(r, { css } = {}) {
     `<tr${meSq(x.me)}><td class="num">${i + 1}</td><td>${esc(x.owner)}`
     + `${truthy(x.me) ? `<br><small class=sub>${pct(x.p_win_policy)} with the recommended bids</small>` : ""}</td>`
     + `<td class="num r"><b>${pct(x.p_win)}</b></td>`
-    + `<td class="num r">${pct(x.p_win_frozen)}</td><td class="num r">$${x.faab}</td>`
+    + `<td class="num r">$${x.faab}</td>`
     + `<td class="num r">${fmtG(x.ros_proj)}</td>`
     + `<td class="num r" data-tip="${esc(`Weakest projected lineup: week ${x.worst_week}, ${fmtG(x.worst_proj)} pts (byes/injuries)`)}" tabindex="0">wk ${x.worst_week} · ${f0(x.worst_proj)}</td>`
     + `<td>${riskChip(x.p_chop_now)}</td><td class="num r">${f1(x.e_weeks)}</td></tr>`).join("");
-  const broke = pw.filter((x) => x.faab <= usd(15)).map((x) => x.owner);
-  const brokeTxt = broke.length ? broke.map(esc).join(", ") + ` have $${usd(15)} or less` : "nobody is broke yet";
-  const powerBox = `<section class="box"><h2>Power rankings <small>${fmtComma(r.sims.dynamic_paths)}+ season paths</small></h2><div class="inner">
-  <div class="tbl"><table><thead><tr><th>#</th><th>Team</th><th class="r">Win league</th><th class="r">Frozen rosters</th><th class="r">FAAB</th><th class="r">Lineup proj /wk</th><th class="r">Weakest week</th><th>Chop wk ${wk}</th><th class="r">Weeks survived of ${weeks.length}</th></tr></thead><tbody>${pwRows}</tbody></table></div>
-  <p class="note"><b>Win league</b> plays every remaining week and auction, with every manager, you included, bidding the way they have all season. That's the fair ranking; under your name is your chance if you bid the recommended way instead. <b>Frozen rosters</b> is the same race with no more auctions: it rewards teams that already spent (${brokeTxt}) and ignores what money will buy. Lineup proj is the average projected best lineup over weeks ${wRange}; the weakest week is the bye-week hole most likely to get them chopped.</p>
+  const powerBox = `<section class="box"><h2>Power rankings <small>${fmtComma(sims.power)} seasons</small></h2><div class="inner">
+  <div class="tbl"><table><thead><tr><th>#</th><th>Team</th><th class="r">Win league</th><th class="r">FAAB</th><th class="r">Lineup proj /wk</th><th class="r">Weakest week</th><th>Chop wk ${wk}</th><th class="r">Weeks survived of ${weeks.length}</th></tr></thead><tbody>${pwRows}</tbody></table></div>
+  <p class="note"><b>Win league</b> plays every remaining week and auction, with every manager, you included, bidding the way they have all season. That's the fair ranking; under your name is your chance if you bid the recommended way instead. Lineup proj is the average projected best lineup over weeks ${wRange}; the weakest week is the bye-week hole most likely to get them chopped.</p>
 </div></section>`;
 
   // ---- FAAB pace box
@@ -514,8 +403,16 @@ export function render(r, { css } = {}) {
 </div></section>`;
 
   const L = cop.loadings, sameC = cop.same_team_corr, oppC = cop.opp_team_corr;
-  const seAt5 = fmtFixed(100 * (0.05 * 0.95 / Math.max(sims.season, 1)) ** 0.5, 2);
-  // Timings are Python floats, so they print as "445.0", not "445".
+  // this week's numbers are worked out (sims.week and sims.lineups are null then) or, late in the week, simulated
+  const pts = (se) => `±${fmtFixed(100 * se, 3)} pts`;
+  const chopSims = sims.week === null ? "" : ` <small>${fmtComma(sims.week)} sims</small>`;
+  const lineupSims = sims.lineups === null ? "" : ` · ${fmtComma(sims.lineups)} sims each`;
+  const lineupNote = !lus.length ? "No legal lineup: some starting spot has nobody with a projection." : sims.lineups === null ? `Every lineup's risk is worked out against the same rivals, to ${pts(sims.lineups_se)}, so even small gaps between rows are real differences.`
+    : "Every lineup is scored on the same simulated weeks, so even small gaps between rows are real differences, not noise.";
+  const whyMc = sims.week === null
+    ? "This week's chop odds are worked out, not simulated. Given how each game and each NFL team goes, every player's score is independent of the rest, so a "
+      + `lineup's total has an exact distribution, and what's left is an average over how the games go (standard error ${pts(sims.week_se)}). `
+    : `Too little of this week is left to work its chop odds out, so they come from ${fmtComma(sims.week)} simulated weeks. `;
   const timings = Object.entries(r.timings).map(([k, v]) => `${k} ${pyFloat(v)}s`).join(", ");
   const style = css === undefined ? "" : `<style>${css}</style>\n`;
 
@@ -525,8 +422,8 @@ export function render(r, { css } = {}) {
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Barlow:wght@400;500;600&family=IBM+Plex+Mono:wght@400;600&display=swap">
 ${style}<div class="wrap">
 <header class="top">
-  <div><div class="sub">${esc(r.league)} · guillotine · week ${wk} of ${r.final_week}${pend}</div>
-  <h1>${esc(me)} chop sheet</h1></div>
+  <div><h1>${esc(me)} chop sheet</h1>
+  <div class="sub">${esc(r.league)} · week ${wk} of ${r.final_week}${pend}</div></div>
   <div class="meta">FAAB $${r.faab_me} · data pulled ${fet}<br>sims run ${gen} on ${r.threads} threads</div>
 </header>
 
@@ -536,19 +433,19 @@ ${liveBox}
 
 ${powerBox}
 
-<section class="box"><h2>Week ${wk}: the chop line <small>${fmtComma(sims.season)} sims</small></h2><div class="inner">
+<section class="box"><h2>Week ${wk}: the chop line${chopSims}</h2><div class="inner">
   <div class="legend"><span><i style="background:var(--you)"></i>you</span><span><i style="background:var(--rival)"></i>lowest of the other ${st.length - 1}</span><span>bar = middle half, line = 10th–90th pct, tick = median</span></div>
   ${rc}
   <p class="note">You're chopped when your score falls below the lowest rival's. Your chop risk this week: ${riskChip(mine.p_chop_now)}</p>
 </div></section>
-<section class="box"><h2>Week ${wk}: lineup <small>${r.n_lineups} legal lineups · ${fmtComma(sims.lineups)} sims each</small></h2><div class="inner">
+<section class="box"><h2>Week ${wk}: lineup <small>${r.n_lineups} legal lineups${lineupSims}</small></h2><div class="inner">
   <div class="tbl"><table><thead><tr><th>#</th><th class="r">Chop risk</th><th class="r">Pts ± sd</th><th>Starters</th><th></th></tr></thead><tbody>${luHtml}</tbody></table></div>
-  <p class="note">Every lineup is scored on the same simulated weeks, so even small gaps between rows are real differences, not noise. Inactive starters are covered by your best eligible bench player.</p>
+  <p class="note">${lineupNote} Inactive starters are covered by your best eligible bench player.</p>
 </div></section>
 
-<section class="box"><h2>Free agents for your open spot <small>$0, first come</small></h2><div class="inner">
-  <div class="tbl"><table><thead><tr><th>Player</th><th class="r">Wk ${wk}</th><th class="r">ROS /wk</th><th class="r">Win league</th><th class="r">Survive wk ${wk}</th><th></th></tr></thead><tbody>${faRows}</tbody></table></div>
-  <p class="note">Change in your chances from adding the player and changing nothing else (opponents' rosters frozen). Players dropped since the last waiver run are left out because they still need a claim.</p>
+<section class="box"><h2>Free agents</h2><div class="inner">
+  <div class="tbl"><table><thead><tr><th>Add</th><th>Drop</th><th class="r">Wk ${wk}</th><th class="r">ROS /wk</th><th class="r">Win league</th></tr></thead><tbody>${moveRows}</tbody></table></div>
+  <p class="note">What making that move now does to your chance to win the league, over ${fmtComma(sims.claims)} seasons with every later auction played, and with anyone who has a hole free to start a free agent. These are the ones who add most to your lineups. Players dropped since the last waiver run${truthy(lv) ? ", and those whose game has started," : ""} need a claim, so they are left out.</p>
 </div></section>
 <section class="box"><h2>Your roster <small>projected points, weeks ${wRange}</small></h2><div class="inner">
   <div class="tbl"><table><thead><tr><th>Player</th><th>Status</th><th>Wk ${wk}</th>${weeks.map((w) => `<th class="r">${w}</th>`).join("")}</tr></thead><tbody>${rosterRows}</tbody></table></div>
@@ -556,14 +453,9 @@ ${powerBox}
 
 ${scenBlocks}
 
-<section class="box"><h2>What a FAAB dollar is worth <small>${fmtComma(D.budgets[0].n)} paths per point</small></h2><div class="inner">
-  <div class="legend"><span><i style="background:var(--you)"></i>rivals as fitted</span><span><i style="background:var(--rival)"></i>rivals bid ~2× as often, ~35% higher</span></div>
+<section class="box"><h2>What a FAAB dollar is worth <small>${fmtComma(sims.budgets)} seasons per point</small></h2><div class="inner">
   ${moneyChart}
-  <p class="note">Same rest of season, different starting budget. The curve is flat at the top, so a little spending is free. It falls fast near the bottom: money is what lets you buy the studs that come loose when strong teams get chopped late.</p>
-</div></section>
-<section class="box"><h2>How hard to bid <small>× the league-typical bid for the same gain</small></h2><div class="inner">
-  <div class="tbl">${heat.join("")}</div>
-  <p class="note">P(win league) for each bidding style, all on the same ${fmtComma(D.sweep[0].n)} season paths. Darker is better. The sheet bids <b>${fmtG(used.m_early)}×</b> early and <b>${fmtG(used.m_late)}×</b> after week 12 (outlined, ${pct(used.p_win)}). ${topTxt} Overbidding early burns the budget on players who only marginally upgrade you.</p>
+  <p class="note">The same seasons with a different starting budget, bidding by the same rule. The bids above already count this. Use it for trades that include FAAB.</p>
 </div></section>
 
 ${paceBox}
@@ -574,51 +466,49 @@ ${paceBox}
 </div></section>
 
 <section class="box"><h2>The math: scores</h2><div class="inner math">
-  <h3>1 · The chop</h3>
+  <h3>The chop</h3>
   <p>Each week, the lowest score among the alive teams is chopped. Your weekly risk is the probability that your total is below the minimum of the others, which depends on the whole joint distribution, not just averages:</p>
   <div class="eq">P(chop) = P( S_you &lt; min_j S_j )
 S_team  = Σ_slots score(starter, or first available bench sub)</div>
-  <h3>2 · One player's week</h3>
+  <h3>One player's week</h3>
   <p>Fitted on ${fmtComma(cop.n_obs)} projected-vs-actual player weeks (last season plus this one). For each position and projection level, the empirical distribution of actual ÷ projected gives the quantile function, so busts, in-game injuries and boom weeks all come straight from data. Projections were unbiased in every bucket.</p>
   <div class="eq">score_i = proj_i · R_pos(u_i ; proj_i)
           R = empirical quantiles of actual ÷ projected
 u_i     = Φ( a_pos · F_team + √(1 − a_pos²) · ε_i )
 F_team  = √g · G_game + √(1 − g) · T_team
 a = QB ${pyFloat(L.QB)}, RB ${pyFloat(L.RB)}, WR ${pyFloat(L.WR)}, TE ${pyFloat(L.TE)}     g = ${pyFloat(cop.game_share)}</div>
-  <p>Measured residual correlations: QB–WR ${pyFloat(sameC["QB-WR"])}, QB–TE ${pyFloat(sameC["QB-TE"])}, RB–RB ${pyFloat(sameC["RB-RB"])} (committees cannibalize), opposing QBs ${pyFloat(oppC["QB-QB"])} (shootouts). Future weeks add a random-walk drift in each player's level (sd 0.10 per week, log scale) and a 2% weekly chance of a multi-week injury (mean 3 weeks).</p>
+  <p>Measured residual correlations: QB–WR ${pyFloat(sameC["QB-WR"])}, QB–TE ${pyFloat(sameC["QB-TE"])}, RB–RB ${pyFloat(sameC["RB-RB"])} (committees cannibalize), opposing QBs ${pyFloat(oppC["QB-QB"])} (shootouts). Future weeks add a random-walk drift in each player's level (sd 0.10 per week, log scale) and a 6.4% weekly chance of a new absence (QB 8.6%): one in eight lasts the season (QB one in five), the rest two weeks on average (QB a week and a half).</p>
 </div></section>
 
 <section class="box"><h2>The math: bids</h2><div class="inner math">
-  <h3>3 · Rivals' bids</h3>
+  <h3>Rivals' bids</h3>
   <div class="eq">gain_ji = mean over the next 4 wks of
           max(0, proj_iw − weakest starter i could replace on team j)
-P(j bids)      = logistic(${pyFloat(pa.a0)} + ${pyFloat(pa.a_log1p_gain)}·ln(1+gain) ${pyFloatSigned(pa.a_log_budget)}·ln(budget) + v_j)
-ln(bid | bids) = ${pyFloat(sz.b0)} + ${pyFloat(sz.b_gain)}·gain + ${pyFloat(sz.b_log_budget)}·ln(budget) + ${pyFloat(sz.b_leg)}·week + u_j + e
+rank_i         = i's place in the chopped roster by average gain
+cap_j          = min(j's FAAB, richest other team's FAAB + $1)
+P(j bids)      = logistic(${pyFloat(pa.a0)} + ${pyFloat(pa.a_log1p_gain)}·ln(1+gain) ${pyFloatSigned(pa.a_log_rank)}·ln(rank) + v_j)
+ln(bid | bids) = ${pyFloat(sz.b0)} + ${pyFloat(sz.b_gain)}·gain + ${pyFloat(sz.b_log_cap)}·ln(cap_j) ${pyFloatSigned(sz.b_log_rank)}·ln(rank) + u_j + e
+                 never above cap_j
                  sd(e) = ${pyFloat(sz.sigma)}</div>
-  <p>${fitSrc} Each extra lineup point a week raises a typical bid by about ${f0(100 * (2.71828 ** sz.b_gain - 1))}%, and bids rise about ${f0(100 * (2.71828 ** sz.b_leg - 1))}% per week as the season goes on.${r2Txt}</p>
-  <h3>4 · Your bid</h3>
-  <p>Sleeper FAAB is a sealed first-price auction: highest bid wins and pays its own bid. If F(b) is the chance your bid beats every rival and V is what the player adds to your win chance, the textbook answer is the bid that maximizes F(b) · (V − λb), where λ is what a dollar is worth to you later. Here λ isn't constant (the money curve bends), and V depends on what you'd buy later instead. So the sheet doesn't use the formula directly. It plays the whole rest of the season with every candidate bid and picks the one with the highest P(win league):</p>
-  <div class="eq">b* = argmax_b  P(win league | bid b on player i,
-                then your best policy in every later auction)</div>
+  <p>${fitSrc} Each extra lineup point a week raises a typical bid by about ${f0(100 * (2.71828 ** sz.b_gain - 1))}%, and the best player on the roster draws about ${f1(2 ** -sz.b_log_rank)}× what the second best does. Everyone can see what the others have left, so nobody bids more than it takes to beat the richest of them.${r2Txt}</p>
+  <h3>Your bids</h3>
+  <p>Sleeper FAAB is a sealed first-price auction, run from the highest bid down until your money is gone. Each bid is the best answer to F(b), the exact chance that b beats every rival, with the player's worth and the money's worth in one unit, your log chance to win the league:</p>
+  <div class="eq">b* = argmax_b  F(b) · [ V − (M(B) − M(B − b)) ]
+V  = Σ_weeks  g_w( E max(0, proj_w − the starter he'd replace by then) )
+M  = what the money buys in the auctions still to come, bidding this way there too</div>
+  <p>g_w(x) is how much x more points raise the log chance to get through week w: the first points help most, and a week you'd survive anyway has little to give. It, the starters you'd have by then and M come from pilot seasons of this league. Not bidding is worth the chance that he's left for $0.</p>
 </div></section>
 
 <section class="box"><h2>The math: checks</h2><div class="inner math">
-  <h3>5 · Why Monte Carlo, and why not just more of it</h3>
-  <p>The quantities here are minimums of correlated, skewed, zero-inflated sums run through lineup logic and elimination, so there's no clean closed form. Past about a million sims the sampling error (±${seAt5} pts on a 5% risk) is far below the model error in the projections. So the CPU goes to <b>common random numbers</b> instead: every lineup, pickup and bid is scored on the same simulated weeks, which makes differences between choices sharper than more draws would. The rest goes into the ${D.sweep.length}-policy and per-bid season sweeps.</p>
-  <h3>6 · Does it work?</h3>
-  <p>${btTxt}</p>
-  <h3>Known gaps</h3>
-  <p>Frozen-roster numbers ignore the auctions (the dynamic sims don't). Rivals are assumed to start their max-projection lineup. Bid behavior is fit from about 7 weeks of history, so the stress-test line shows how the answer moves if rivals bid harder. The roster cap drops the weakest rest-of-season player automatically.</p>
+  <h3>What is worked out and what is simulated</h3>
+  <p>${whyMc}The rest of the season is simulated: rosters, lineups, chops and auctions feed on each other. Every set of claims and every free-agent move is scored on the same seasons, which makes the differences between them sharper than more seasons would.</p>
+${btTxt ? `  <h3>Past weeks</h3>\n  <p>${btTxt}</p>\n` : ""}  <h3>Known gaps</h3>
+  <p>The bidding rule beats every fixed multiple of a typical bid in these sims. Replayed against the real bids of two seasons of a 17-team league, its teams outscored ones bidding 1.5× typical and did about as well as ones bidding 0.75×: two seasons can't separate those. So read a gain in win chance as the sims' answer, not a measured one.</p>
+  <p>The chance to get a player is a guide too. In those auctions bids it gave 50–75% won 44% of the time, and long shots it gave under 25% won 35%.</p>
+  <p>Rivals are assumed to start their max-projection lineup and to keep bidding the way they have. When someone wins a player without a spot for him, the sims drop whoever his lineups would miss least. Projections for later weeks are today's.</p>
+  <p>Timings for this run: ${timings}.</p>
 </div></section>
 
-<section class="box"><h2>Re-run it</h2><div class="inner">
-  <pre class="cmd">cd ~/Desktop/"Fantasy 2026"/guillotine
-.venv/bin/python fetch.py && .venv/bin/python run.py
-    # ~7 min on 8 threads, runs at low priority
-GSIM_THREADS=4 .venv/bin/python run.py   # fewer cores
-.venv/bin/python run.py --quick          # 1/8 of the sims, ~1 min</pre>
-  <p class="note">Do this Tuesday after the chop, before bids lock. The auction boxes then switch from "if X is chopped" to the real roster on waivers and spend their sims on that one auction. Timings for this run: ${timings}.</p>
-</div></section>
 </div>
 </div>
 <div id="tip" role="tooltip"></div>
